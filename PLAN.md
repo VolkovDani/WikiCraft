@@ -147,7 +147,7 @@
 | Testing | `cargo-nextest`, `insta` (snapshots), `proptest`, `testcontainers`, Playwright (e2e), `k6`/`goose` (load) | — |
 
 ### 3.4 Core data model (first cut)
-- [ ] **P0** `workspace` (tenant) → `space` → `node` (page | folder | blog_post | whiteboard | database | live_doc | smart_link) — partial: workspaces → spaces → pages with kind page | folder | blog | link / no whiteboard, database or live_doc node kinds (drawings are blocks inside pages)
+- [ ] **P0** `workspace` (tenant) → `space` → `node` (page | folder | blog_post | whiteboard | database | live_doc | smart_link) — partial: workspaces → spaces → pages with kind page | folder | blog | link | whiteboard / no database or live_doc node kinds
 - [x] **P0** Page tree: `parent_id` + fractional-index `position` (stable concurrent reordering); closure table or `ltree` for fast subtree queries — float `position` with midpoint inserts (siblings renumbered when the gap runs out); subtree queries use recursive CTEs, no closure table / `ltree`
 - [ ] **P0** `page_version` (immutable snapshots: ProseMirror JSON + author + message + timestamp), `page_draft`, `yjs_update` log + periodic `yjs_snapshot` — partial: immutable `page_versions` (PM JSON, author, message, timestamp); live Yjs state stored merged in `pages.ydoc` / no `page_draft`, no `yjs_update` log or separate `yjs_snapshot` table
 - [x] **P0** `attachment` (+ `attachment_version`) → content-addressed `blob` (sha256, dedup)
@@ -195,7 +195,7 @@ Status as of 2026-11-09: `[x]` done · `[~]` partial · `[ ]` not started.
 - [x] **P1** Space directory with search, categories, filters (team, personal, archived, starred) `C X` (name/key filter, categories, starred filter and starred first; all / team / personal spaces; archived spaces the reader can still read (`GET /spaces?archived=true`), also in Admin → Spaces)
 - [x] **P1** Space categories / tags `C` — one category per space (Space settings → Details); the space directory groups and filters by it
 - [x] **P1** Space archive (read-only, hidden from search by default) and restore `C`
-- [~] **P1** Space sidebar: page tree, shortcuts/links, blog, whiteboards, databases, custom sections `C` (page tree, blog, and shortcuts: space admins pin web addresses or wiki paths in Space settings or from the page menu; kept by space copies and backups. No whiteboards/databases/custom sections)
+- [~] **P1** Space sidebar: page tree, shortcuts/links, blog, whiteboards, databases, custom sections `C` (page tree, blog, and shortcuts: space admins pin web addresses or wiki paths in Space settings or from the page menu; kept by space copies and backups. Whiteboards are items of the page tree. No databases/custom sections)
 - [~] **P1** Space-level look & feel: theme, colors, header image, sidebar config `C X` (Space settings → Look: an accent colour that replaces the workspace's inside the space, and a sidebar without the blog; kept by space copies and backups. No header image (the home page's cover does that) or other sidebar sections)
 - [x] **P1** Space templates (create a space prefilled with a page structure) `C X`
 - [x] **P1** Space permissions screen (users × groups × anonymous × guests matrix) `C DC X B`
@@ -214,7 +214,7 @@ Status as of 2026-11-09: `[x]` done · `[~]` partial · `[ ]` not started.
 - [x] **P1** Blog posts / news per space (date-based, separate from tree, RSS/Atom) `C X` — Atom feed per space blog (`/api/spaces/{key}/blog.atom`: latest 20 visible posts with their text, absolute links, no drafts; anonymous for public spaces, API tokens otherwise)
 - [~] **P1** Live docs (always-live document, no publish step) vs. classic pages (draft → publish) as a per-page mode `C` (live mode only; no draft/publish)
 - [x] **P1** Smart link / embed nodes in the tree (link to an external resource as a tree item) `C` — Create → "Link to a website": a tree item that opens the URL in a new tab (its page shows a link preview)
-- [ ] **P2** Whiteboards as first-class tree items (see §4.10) `C D`
+- [x] **P2** Whiteboards as first-class tree items (see §4.10) `C D`
 - [ ] **P2** Databases as first-class tree items (see §4.9) `C D`
 - [x] **P1** Page emoji / icon and cover image `C D O` (SVG symbol icons by design)
 - [x] **P1** Page width setting (fixed / full width) `C D`
@@ -416,13 +416,15 @@ Status as of 2026-11-09: `[x]` done · `[~]` partial · `[ ]` not started.
 - [x] **P1** Draw.io integration (self-hosted draw.io editor in an iframe; store `.drawio` + SVG) `D X C(app)` — `/draw.io diagram`: draw.io in embed mode in a full-screen frame (diagrams.net by default, or a self-hosted draw.io set in Admin; empty turns editing off), JSON postMessage protocol with origin checks, sandboxed frame; XML kept in the page, PNG preview attachment for readers / shared pages / exports; cell labels searchable; Confluence draw.io macros import as editable diagrams (their diagram file + preview)
 - [x] **P1** Excalidraw block `D`
 - [~] **P1** Mermaid / PlantUML text diagrams `D X` (Mermaid client-side only)
-- [ ] **P2** Native infinite-canvas whiteboards: sticky notes, shapes, connectors, text, frames, images, pen `C` — decided 2026-12-07 (issue #10): a `whiteboard` page kind on the existing Yjs rooms and permissions, no external service; templates, timer and private notes as separate steps
-  - [ ] Real-time multi-user (Yjs)
-  - [ ] Templates (retro, brainstorming, journey map, SWOT, kanban)
-  - [ ] Voting, timer, emoji reactions on objects `C`
+- [~] **P2** Native infinite-canvas whiteboards: sticky notes, shapes, connectors, text, frames, images, pen `C` — decided 2026-12-07 (issue #10): a `whiteboard` page kind on the existing Yjs rooms and permissions, no external service. Done: Excalidraw canvas as a page of its own, sticky notes, images as attachments, page permissions, history, copies and backups
+  - [x] Real-time multi-user (Yjs) — element-level merging, named cursors, reconnect
+  - [~] Templates (retro, brainstorming, journey map, SWOT, kanban) — retrospective only
+  - [x] Shared timer `C`
+  - [x] Private sticky-note rounds, revealed together anonymously or with names
+  - [ ] Voting, emoji reactions on objects `C`
   - [ ] Convert stickies → tasks / issues / database rows `C`
   - [ ] Embed pages, databases, smart links on the canvas `C`
-  - [ ] Export PNG/SVG/PDF; dark mode `C`
+  - [~] Export PNG/SVG/PDF; dark mode `C` — HTML, Word and PDF exports show the board's PNG preview
 - [ ] **P3** Gliffy → draw.io converter (import)
 
 ### 4.11 Search & discovery
