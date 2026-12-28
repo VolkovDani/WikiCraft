@@ -853,10 +853,17 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
     let mut discussions: HashMap<Uuid, Vec<Vec<crate::notion_html::Comment>>> =
         discussions.into_iter().filter_map(|(n, d)| path_index.get(&n).map(|id| (*id, d))).collect();
     let covers: HashMap<Uuid, String> = covers.into_iter().filter_map(|(n, c)| path_index.get(&n).map(|id| (*id, c))).collect();
-    let mut comment_authors: HashMap<String, Uuid> = HashMap::new();
+    let mut comments = CommentImport::default();
     for (id, dir, mut doc) in pending_docs {
         // the comments' files and links are handled with those of the text
         let mut discussions = discussions.remove(&id).unwrap_or_default();
+        if !a.perms.has(Perm::AddComments) {
+            // no comments from somebody who may not write any: they stay below the text
+            for discussion in discussions.drain(..) {
+                doc.content.push(Node::new(nodes::HORIZONTAL_RULE));
+                doc.content.extend(discussion.into_iter().flat_map(|c| c.signed()));
+            }
+        }
         let blocks = doc.content.len();
         doc.content.extend(discussions.iter_mut().flatten().map(|c| std::mem::take(&mut c.doc)));
         // file names the page lists for its attachments (Confluence HTML export)
@@ -972,7 +979,7 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
         if let Some(c) = cover.map(|c| urls.get(c).unwrap_or(c)).filter(|c| crate::routes::pages::valid_cover(c)) {
             sqlx::query("UPDATE pages SET cover = $2 WHERE id = $1").bind(id).bind(c).execute(&state.db).await?;
         }
-        import_discussions(state, user, id, discussions, &mut comment_authors).await?;
+        import_discussions(state, user, id, discussions, &mut comments).await?;
         sqlx::query("UPDATE pages SET content = $2, text_content = $3 WHERE id = $1")
             .bind(id)
             .bind(doc.to_json())
@@ -1059,6 +1066,15 @@ fn relation_value(pages: &[(String, Option<Uuid>)], list: bool) -> (&'static str
     }
 }
 
+/// Who and when for the comments of an import.
+#[derive(Default)]
+struct CommentImport {
+    /// The accounts of the authors by name.
+    authors: HashMap<String, Uuid>,
+    /// The time zone of the importing user.
+    zone: Option<String>,
+}
+
 /// The comments of a page of Notion's HTML export. As in a Confluence import, an author gets an
 /// account that can't sign in and that administrators can merge into the person's own. Only
 /// administrators write in the name of others that way: anybody else's import has the comments
@@ -1068,40 +1084,40 @@ async fn import_discussions(
     user: &User,
     page: Uuid,
     discussions: Vec<Vec<crate::notion_html::Comment>>,
-    authors: &mut HashMap<String, Uuid>,
+    known: &mut CommentImport,
 ) -> ApiResult<()> {
-    if discussions.is_empty() {
-        return Ok(());
-    }
-    // the times are those of whoever exported: taken to be in the time zone of the importing user
-    let zone: String = sqlx::query_scalar(
-        "SELECT COALESCE(z.name, 'UTC') FROM users u JOIN workspaces w ON w.id = u.workspace_id
-           LEFT JOIN pg_timezone_names z ON z.name = COALESCE(u.timezone, NULLIF(w.settings->>'timeZone', '')) WHERE u.id = $1",
-    )
-    .bind(user.id)
-    .fetch_one(&state.db)
-    .await?;
+    let mut n = 0;
     for discussion in discussions {
         let mut first: Option<Uuid> = None;
         for mut c in discussion {
-            let (author, time) = if user.is_admin() {
-                let author = match authors.get(&c.author) {
-                    Some(id) => *id,
+            let (author, time, doc) = if user.is_admin() {
+                let author = match known.authors.get(&c.author) {
+                    _ if c.author.is_empty() => None,
+                    Some(id) => Some(*id),
                     None => {
                         let id = notion_author(state, user, &c.author).await?;
-                        authors.insert(c.author.clone(), id);
-                        id
+                        known.authors.insert(c.author.clone(), id);
+                        Some(id)
                     }
                 };
-                let time = notion_time(&c.time);
-                if time.is_none() {
+                // the times have no seconds: the order of the comments goes below them
+                let time = notion_time(&c.time).map(|t| t + chrono::Duration::microseconds(n));
+                if time.is_none() && !c.time.is_empty() {
                     c.doc.content.insert(0, Node::paragraph(vec![Node::text(c.time.clone())]));
                 }
-                (author, time)
+                (author, time, c.doc)
             } else {
-                c.doc.content.insert(0, Node::paragraph(vec![Node::text(format!("{}, {}", c.author, c.time))]));
-                (user.id, None)
+                (Some(user.id), None, Node::doc(c.signed()))
             };
+            n += 1;
+            // the times are those of whoever exported: taken to be in the zone of who imports
+            if known.zone.is_none() {
+                let zone = sqlx::query_scalar(
+                    "SELECT COALESCE(z.name, 'UTC') FROM users u JOIN workspaces w ON w.id = u.workspace_id
+                       LEFT JOIN pg_timezone_names z ON z.name = COALESCE(u.timezone, NULLIF(w.settings->>'timeZone', '')) WHERE u.id = $1",
+                );
+                known.zone = Some(zone.bind(user.id).fetch_one(&state.db).await?);
+            }
             let id = new_id();
             sqlx::query(
                 "INSERT INTO comments (id, page_id, parent_id, author_id, content, text_content, created_at, updated_at)
@@ -1111,10 +1127,10 @@ async fn import_discussions(
             .bind(page)
             .bind(first)
             .bind(author)
-            .bind(c.doc.to_json())
-            .bind(wikicraft_doc_model::text::plain_text(&c.doc))
+            .bind(doc.to_json())
+            .bind(wikicraft_doc_model::text::plain_text(&doc))
             .bind(time)
-            .bind(&zone)
+            .bind(&known.zone)
             .execute(&state.db)
             .await?;
             first.get_or_insert(id);

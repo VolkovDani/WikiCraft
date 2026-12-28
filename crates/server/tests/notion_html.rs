@@ -389,3 +389,65 @@ async fn checkboxes_of_rows_that_the_csv_file_leaves_out() {
         assert_eq!(p["properties"][0]["value"], value, "{title}: {p}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn comments_need_the_permission_to_comment() {
+    let app = common::spawn().await;
+    let owner = app.setup().await;
+    let (eve, eve_id) = app.user(&owner, "eve@acme.test", "member").await;
+    app.post(&owner, "/spaces", json!({"key": "QUIET", "name": "Quiet", "defaultRole": "none"})).await;
+    let grants = json!({"grants": [{"subjectType": "user", "subjectId": eve_id, "role": "editor", "denied": ["comment.add"]}]});
+    assert_eq!(app.put(&owner, "/spaces/QUIET/permissions", grants).await.0, 204);
+    let res = upload(&app, &eve, "QUIET", sample_with_comments()).await;
+    assert_eq!((&res["pages"], &res["attachments"]), (&json!(1), &json!(2)), "{res}");
+    let id = pages(&app, &eve, "QUIET").await["Launch"].clone();
+    assert_eq!(app.get(&eve, &format!("/pages/{id}/comments")).await.1, json!([]));
+    // nothing is lost: they are in the page, below its text
+    let s = app.get(&eve, &format!("/pages/{id}")).await.1["content"].to_string();
+    let mut at = 0;
+    for part in [
+        "Body text",
+        "Ada Example, Oct 13, 2026, 11:30 AM",
+        "The plan is ready.",
+        "/api/attachments/",
+        "Ben Sample, Oct 14, 2026, 9:05 PM",
+        "Looks good",
+        "Another topic",
+    ] {
+        at += s[at..].find(part).unwrap_or_else(|| panic!("{part} missing or out of order: {s}"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn comments_keep_their_order_and_text() {
+    let app = common::spawn().await;
+    let owner = app.setup().await;
+    app.post(&owner, "/spaces", json!({"key": "ORDER", "name": "Order"})).await;
+    let time = "Oct 13, 2026, 11:30 AM";
+    // the time has no seconds: many comments of one minute
+    let list: String = (0..30).map(|i| comment("Ada Example", time, &format!("<div>Number {i}</div>"))).collect();
+    let html = page("Minute", "", "<p>Text</p>", &format!("<div><ul class=\"toggle\">{list}</ul></div>"));
+    // what the export lacks is left open, the text stays
+    let odd = [
+        "<li><div><span class=\"user\"><b>Ada Example</b></span></div><div>No time</div></li>",
+        "<li><div><span class=\"user\"><time>Oct 14, 2026, 11:30 AM</time></span></div><div>No author</div></li>",
+        "<li><div>Neither</div></li>",
+        "<li><div><span class=\"user\"><b>Ada Example</b> <time>13. Okt. 2026</time></span></div><div>Other date</div></li>",
+    ];
+    let odd = page("Odd", "", "<p>Text</p>", &odd.map(|c| format!("<div><ul class=\"toggle\">{c}</ul></div>")).concat());
+    upload(&app, &owner, "ORDER", zip(&[("Minute.html", html.as_bytes()), ("Odd.html", odd.as_bytes())])).await;
+    let ids = pages(&app, &owner, "ORDER").await;
+    let (_, c) = app.get(&owner, &format!("/pages/{}/comments", ids["Minute"])).await;
+    let texts: Vec<&str> = c.as_array().unwrap().iter().map(|c| c["content"]["content"][0]["content"][0]["text"].as_str().unwrap()).collect();
+    assert_eq!(texts, (0..30).map(|i| format!("Number {i}")).collect::<Vec<_>>());
+    let times: std::collections::HashSet<&str> = c.as_array().unwrap().iter().map(|c| c["createdAt"].as_str().unwrap()).collect();
+    assert_eq!(times.len(), 30, "the order does not depend on the database: {times:?}");
+    let (_, c) = app.get(&owner, &format!("/pages/{}/comments", ids["Odd"])).await;
+    let c = c.as_array().unwrap();
+    let find = |text: &str| c.iter().find(|c| c["content"].to_string().contains(text)).unwrap_or_else(|| panic!("{text}: {c:?}"));
+    assert_eq!(c.len(), 4, "{c:?}");
+    assert_eq!(find("No time")["authorName"], "Ada Example");
+    assert_eq!((&find("No author")["authorName"], &find("No author")["createdAt"]), (&Value::Null, &json!("2026-10-14T11:30:00.000001Z")));
+    assert_eq!(find("Neither")["authorName"], Value::Null);
+    assert!(find("Other date")["content"].to_string().contains("13. Okt. 2026"));
+}

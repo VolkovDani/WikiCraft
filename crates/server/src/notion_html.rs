@@ -16,6 +16,15 @@ pub struct Comment {
     pub doc: Node,
 }
 
+impl Comment {
+    /// The text of the comment below a line with its author and time.
+    pub fn signed(self) -> Vec<Node> {
+        let who = [self.author, self.time].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
+        let line = (!who.is_empty()).then(|| Node::paragraph(vec![Node::text(who)]));
+        line.into_iter().chain(self.doc.content).collect()
+    }
+}
+
 /// The `<article>` of a page of Notion's export.
 pub fn article(root: &Element) -> Option<&Element> {
     find(root, &|e| e.name.eq_ignore_ascii_case("article") && has_class(e, "page") && find(e, &|b| has_class(b, "page-body")).is_some())
@@ -99,23 +108,25 @@ pub fn discussions(root: &Element) -> Vec<Vec<Comment>> {
     found.into_iter().map(|l| l.children_named("li").filter_map(comment).collect::<Vec<_>>()).filter(|d| !d.is_empty()).collect()
 }
 
-/// `<li>`: who and when, then the text and the files.
+/// `<li>`: who and when, then the text and the files. What isn't there stays empty.
 fn comment(li: &Element) -> Option<Comment> {
-    let mut parts = li.elements();
-    let head = parts.next()?;
-    let author = text_of(find(head, &|e| e.name == "b")?);
-    let time = text_of(find(head, &|e| e.name == "time")?);
+    let head = li.elements().next().filter(|h| find(h, &|e| e.name == "time" || has_class(e, "user-icon") || has_class(e, "user")).is_some());
+    let in_head = |name: &str| head.and_then(|h| find(h, &|e| e.name == name)).map(text_of).unwrap_or_default();
+    let (author, time) = (in_head("b"), in_head("time"));
+    let head = head.filter(|_| !(author.is_empty() && time.is_empty()));
     let mut children = Vec::new();
-    for part in parts {
-        if find(part, &|e| has_class(e, "url-value")).is_some() {
-            children.extend(links_in_lines(part));
-        } else if !part.children.is_empty() {
-            children.push(Dom::Element(element("p", &[], rewritten(part).children)));
+    for part in &li.children {
+        match part {
+            Dom::Element(e) if head.is_some_and(|h| std::ptr::eq(h, e)) => {}
+            Dom::Element(e) if find(e, &|e| has_class(e, "url-value")).is_some() => children.extend(links_in_lines(e)),
+            Dom::Element(e) if !e.children.is_empty() => children.push(Dom::Element(element("p", &[], rewritten(e).children))),
+            Dom::Element(_) => {}
+            text => children.push(text.clone()),
         }
     }
     let doc = convert_content(&element("div", &[], children));
     let empty = doc.content.iter().all(|n| n.content.is_empty() && n.kind == "paragraph");
-    (!author.is_empty() && !empty).then_some(Comment { author, time, doc })
+    (!empty).then_some(Comment { author, time, doc })
 }
 
 /// The links and pictures in `el`, each in a paragraph of its own.
