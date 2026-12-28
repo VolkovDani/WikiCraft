@@ -375,7 +375,9 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
     let mut discussions: HashMap<String, Vec<Vec<crate::notion_html::Comment>>> = HashMap::new();
     let mut covers: HashMap<String, String> = HashMap::new();
     let mut databases: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut html_properties: HashMap<String, String> = HashMap::new();
     for (name, p) in html {
+        html_properties.insert(name.clone(), p.properties);
         word.insert(name.clone(), (p.title, p.doc));
         if p.database {
             databases.insert(name.clone());
@@ -579,6 +581,7 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
     }
     // CSV files (Notion databases) become table pages; a "DB.csv" next to "DB/" is that
     // folder's page, and first-column cells link to the row pages
+    let html_ids: std::collections::HashSet<Uuid> = html_meta.keys().filter_map(|n| path_index.get(n)).copied().collect();
     let csv_names: Vec<&String> = files.iter().map(|(n, _)| n).filter(|n| n.to_lowercase().ends_with(".csv")).collect();
     for name in csv_names.iter().copied() {
         let lower = name.to_lowercase();
@@ -615,9 +618,9 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
             }
         }
         // two pages of one title: Notion's property lines tell which row is whose
-        let text = |path: &str| match files.iter().find(|(n, _)| n == path).map(|(_, data)| String::from_utf8_lossy(data)) {
-            Some(html) if is_html(path) => crate::notion_html::property_lines(&html).into(),
-            text => text.unwrap_or_default(),
+        let text = |path: &str| match html_properties.get(path) {
+            Some(lines) => lines.as_str().into(),
+            None => files.iter().find(|(n, _)| n == path).map(|(_, data)| String::from_utf8_lossy(data)).unwrap_or_default(),
         };
         let mut page_of_row = pages_of_rows(&rows, &row_pages, text);
         // Notion's CSV files leave out some rows (such as new ones without a title), but their
@@ -780,7 +783,8 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
                     tracing::warn!("{name}: properties of a row skipped: {e}");
                     continue;
                 }
-                if let Some((_, _, doc)) = pending_docs.iter_mut().find(|(id, _, _)| id == pid) {
+                // (only the Markdown export has the lines in the text)
+                if let Some((_, _, doc)) = pending_docs.iter_mut().find(|(id, _, _)| id == pid && !html_ids.contains(id)) {
                     let row: Vec<(&str, &str)> = headers.iter().map(String::as_str).zip(r.iter().map(String::as_str)).skip(1).collect();
                     doc.content.drain(..property_paragraphs(&doc.content, &row));
                     if doc.content.is_empty() {
@@ -957,8 +961,8 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
                         // the exact file first (relative to this page), then by file name / title
                         let joined = normalize_path(&if dir.is_empty() { decoded.clone() } else { format!("{dir}/{decoded}") });
                         let stem = decoded.rsplit('/').next().unwrap_or(&decoded).rsplit_once('.').map(|(s, _)| s).unwrap_or(&decoded).to_string();
-                        // Notion links to a database as "DB <id>.md", but exports it as a CSV file only
-                        let database = || joined.strip_suffix(".md").and_then(|s| path_index.get(&format!("{s}.csv")));
+                        // Notion links to a database as "DB <id>.md" or ".html", but exports it as a CSV file only
+                        let database = || joined.strip_suffix(".md").or_else(|| joined.strip_suffix(".html")).and_then(|s| path_index.get(&format!("{s}.csv")));
                         Some(match path_index.get(&joined).or_else(database).or_else(|| title_index.get(&stem.to_lowercase())) {
                             Some(pid) => format!("/pages/{pid}{hash}"),
                             None => format!("/missing?space={}&title={}", space.key, stem),

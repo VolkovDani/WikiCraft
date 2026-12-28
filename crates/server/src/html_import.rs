@@ -22,6 +22,8 @@ pub struct HtmlPage {
     pub discussions: Vec<Vec<notion_html::Comment>>,
     /// Notion HTML export: the page is a database, its body the table that is in its CSV file too.
     pub database: bool,
+    /// Notion HTML export: the properties of a database row, see [`notion_html::property_lines`].
+    pub properties: String,
     /// Notion HTML export: the page's cover picture.
     pub cover: Option<String>,
 }
@@ -134,7 +136,7 @@ pub(crate) fn convert_content(el: &Element) -> Node {
     storage::convert_element(&cleaned(el, false), &NoRefs, &mut Stats::default())
 }
 
-pub(crate) fn parse(src: &str) -> Element {
+fn parse(src: &str) -> Element {
     dom::parse(&strip_raw(src)).0
 }
 
@@ -164,7 +166,8 @@ fn convert_file(src: &str) -> HtmlPage {
         Some(e) => (e, false),
         None => (find(&root, &|e| lname(e, "body")).unwrap_or(&root), true),
     };
-    let content = match notion_html::article(&root) {
+    let notion = notion_html::article(&root);
+    let content = match notion {
         Some(article) => cleaned(&notion_html::content(article), false),
         None => cleaned(content_el, drop_chrome),
     };
@@ -222,8 +225,9 @@ fn convert_file(src: &str) -> HtmlPage {
         parent_href,
         attachments,
         discussions: notion_html::discussions(&root),
-        database: notion_html::article(&root).is_some_and(notion_html::is_database),
-        cover: notion_html::article(&root).and_then(notion_html::cover),
+        database: notion.is_some_and(notion_html::is_database),
+        properties: notion.map(notion_html::property_lines).unwrap_or_default(),
+        cover: notion.and_then(notion_html::cover),
     }
 }
 

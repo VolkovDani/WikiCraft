@@ -391,6 +391,32 @@ async fn checkboxes_of_rows_that_the_csv_file_leaves_out() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn rows_keep_their_text_and_lead_to_their_database() {
+    let app = common::spawn().await;
+    let owner = app.setup().await;
+    app.post(&owner, "/spaces", json!({"key": "ROWS", "name": "Rows"})).await;
+    let database = "a".repeat(32);
+    let notes =
+        "<tr class=\"property-row property-row-text\"><th>Notes</th><td>See <a href=\"https://example.com/spec\">the spec</a> before ordering</td></tr>";
+    let body = format!("<p>Status: waiting for the supplier</p><p>All are in <a href=\"../Parts%20{database}.html\">the list</a></p>");
+    let data = zip(&[
+        (&format!("Parts {database}.csv"), b"Name,Status,Notes\nPump,Open,\n"),
+        (&format!("Parts/Pump {}.html", "b".repeat(32)), page("Pump", "", &body, "").as_bytes()),
+        // a row that Notion leaves out of the CSV file
+        (&format!("Parts/Valve {}.html", "c".repeat(32)), page("Valve", notes, "<p>Text</p>", "").as_bytes()),
+    ]);
+    upload(&app, &owner, "ROWS", data).await;
+    let ids = pages(&app, &owner, "ROWS").await;
+    let s = app.get(&owner, &format!("/pages/{}", ids["Pump"])).await.1["content"].to_string();
+    // the lines of the Markdown export look like this, but here it is the page's text
+    assert!(s.contains("waiting for the supplier"), "{s}");
+    assert!(s.contains(&format!("/pages/{}", ids["Parts"])), "the database has only a CSV file: {s}");
+    let (_, p) = app.get(&owner, &format!("/pages/{}/properties", ids["Valve"])).await;
+    let notes = p["properties"].as_array().unwrap().iter().find(|q| q["key"] == "Notes").unwrap_or_else(|| panic!("{p}"));
+    assert_eq!(notes["value"], "See the spec before ordering", "{p}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn comments_need_the_permission_to_comment() {
     let app = common::spawn().await;
     let owner = app.setup().await;

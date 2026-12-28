@@ -6,7 +6,7 @@
 use wikicraft_confluence::dom::{Dom, Element};
 use wikicraft_doc_model::Node;
 
-use crate::html_import::{convert_content, find, find_all, has_class, parse, text_of};
+use crate::html_import::{convert_content, find, find_all, has_class, text_of};
 
 /// A comment on a page. The export has only the name of its author, and the time as text in the
 /// time zone of whoever exported.
@@ -27,7 +27,8 @@ impl Comment {
 
 /// The `<article>` of a page of Notion's export.
 pub fn article(root: &Element) -> Option<&Element> {
-    find(root, &|e| e.name.eq_ignore_ascii_case("article") && has_class(e, "page") && find(e, &|b| has_class(b, "page-body")).is_some())
+    let has = |e: &Element, class: &str| find(e, &|b| has_class(b, class)).is_some();
+    find(root, &|e| e.name.eq_ignore_ascii_case("article") && has_class(e, "page") && has(e, "page-title") && has(e, "page-body"))
 }
 
 /// The page's text: its description, its body and the files in its properties (the other
@@ -43,7 +44,7 @@ pub fn content(article: &Element) -> Element {
     let mut files = Vec::new();
     find_all(article, &|e| has_class(e, "property-row-file"), &mut files);
     for row in files {
-        children.extend(links_in_lines(&rewritten(row)));
+        children.extend(links_in_lines(row));
     }
     element("div", &[], children)
 }
@@ -56,9 +57,7 @@ pub fn is_database(article: &Element) -> bool {
 
 /// The properties of a database row as the lines Notion's Markdown export has for them:
 /// `# Title`, then `Key: value` with several values separated by commas.
-pub fn property_lines(src: &str) -> String {
-    let root = parse(src);
-    let Some(page) = article(&root) else { return String::new() };
+pub fn property_lines(page: &Element) -> String {
     let title = find(page, &|e| has_class(e, "page-title")).map(text_of).unwrap_or_default();
     let mut rows = Vec::new();
     find_all(page, &|e| has_class(e, "property-row"), &mut rows);
@@ -69,6 +68,9 @@ pub fn property_lines(src: &str) -> String {
         let (Some(key), Some(cell)) = (row.child("th"), row.child("td")) else { continue };
         let mut values = Vec::new();
         find_all(cell, &|e| has_class(e, "selected-value") || has_class(e, "user") || e.name == "a", &mut values);
+        // a text can have links in it: it is no list of values then
+        let letters = |s: String| s.chars().filter(|c| !c.is_whitespace() && *c != ',').collect::<String>();
+        let is_list = relation || values.iter().map(|e| letters(text_of(e))).collect::<String>() == letters(text_of(cell));
         // the pages of a relation with their files, as in the CSV file
         let text = |e: &Element| match e.attr("href").filter(|_| relation) {
             Some(href) => format!("{} ({href})", text_of(e)),
@@ -77,7 +79,7 @@ pub fn property_lines(src: &str) -> String {
         let value = if let Some(checkbox) = find(cell, &|e| has_class(e, "checkbox")) {
             // as in the CSV file
             if has_class(checkbox, "checkbox-on") { "Yes".into() } else { "No".into() }
-        } else if values.is_empty() {
+        } else if values.is_empty() || !is_list {
             text_of(cell)
         } else {
             values.into_iter().map(text).collect::<Vec<_>>().join(", ")
@@ -118,9 +120,14 @@ fn comment(li: &Element) -> Option<Comment> {
     for part in &li.children {
         match part {
             Dom::Element(e) if head.is_some_and(|h| std::ptr::eq(h, e)) => {}
-            Dom::Element(e) if find(e, &|e| has_class(e, "url-value")).is_some() => children.extend(links_in_lines(e)),
-            Dom::Element(e) if !e.children.is_empty() => children.push(Dom::Element(element("p", &[], rewritten(e).children))),
-            Dom::Element(_) => {}
+            Dom::Element(e) => {
+                let mut files = Vec::new();
+                let text = without_files(&rewritten(e), &mut files);
+                if !text_of(&text).is_empty() || find(&text, &|e| e.name == "img").is_some() {
+                    children.push(Dom::Element(element("p", &[], text.children)));
+                }
+                children.extend(files);
+            }
             text => children.push(text.clone()),
         }
     }
@@ -129,11 +136,34 @@ fn comment(li: &Element) -> Option<Comment> {
     (!empty).then_some(Comment { author, time, doc })
 }
 
+/// A copy without the links to the files of a comment. They go to `files`, each in a paragraph of
+/// its own.
+fn without_files(el: &Element, files: &mut Vec<Dom>) -> Element {
+    let mut children = Vec::new();
+    for c in &el.children {
+        match c {
+            Dom::Element(e) if e.name == "a" && has_class(e, "url-value") => files.push(Dom::Element(element("p", &[], vec![c.clone()]))),
+            Dom::Element(e) => children.push(Dom::Element(without_files(e, files))),
+            text => children.push(text.clone()),
+        }
+    }
+    Element { name: el.name.clone(), attrs: el.attrs.clone(), children }
+}
+
 /// The links and pictures in `el`, each in a paragraph of its own.
 fn links_in_lines(el: &Element) -> Vec<Dom> {
-    let mut found = Vec::new();
-    find_all(el, &|e| (e.name == "a" && !text_of(e).is_empty()) || (e.name == "img" && !is_icon(e)), &mut found);
-    found.into_iter().map(|e| Dom::Element(element("p", &[], vec![Dom::Element(e.clone())]))).collect()
+    fn collect(el: &Element, out: &mut Vec<Dom>) {
+        for e in el.elements() {
+            if e.name == "img" || (e.name == "a" && !text_of(e).is_empty()) {
+                out.push(Dom::Element(element("p", &[], vec![Dom::Element(e.clone())])));
+            } else {
+                collect(e, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    collect(&rewritten(el), &mut out);
+    out
 }
 
 fn element(name: &str, attrs: &[(&str, &str)], children: Vec<Dom>) -> Element {
@@ -214,16 +244,25 @@ fn callout(el: &Element) -> Element {
         _ => "info",
     };
     // the first of the two <div> holds the icon
-    let mut content = match el.elements().filter(|e| e.name == "div").nth(1) {
+    let mut divs = el.elements().filter(|e| e.name == "div");
+    let (icon, body) = (divs.next(), divs.next());
+    let mut content = match body {
         Some(body) => rewritten(body).children,
         None => rewritten(el).children,
     };
-    let emoji = el.attr("data-notion-callout-icon").filter(|i| !i.is_empty() && !i.contains(|c: char| c.is_alphanumeric() || c == '/'));
+    let icon = icon.filter(|_| body.is_some());
+    let emoji = el
+        .attr("data-notion-callout-icon")
+        .or_else(|| find(icon?, &|e| e.attr("data-emoji").is_some())?.attr("data-emoji"))
+        .map(String::from)
+        .or_else(|| icon.map(text_of))
+        // an icon of Notion's own has a path or a name
+        .filter(|i| !i.is_empty() && !i.contains(|c: char| c.is_ascii_alphabetic() || c == '/'));
     if let Some(emoji) = emoji {
         let first = content.iter_mut().find(|d| !matches!(d, Dom::Text(t) if t.trim().is_empty()));
         match first {
             Some(Dom::Element(p)) if p.name == "p" => p.children.insert(0, Dom::Text(format!("{emoji} "))),
-            _ => content.insert(0, Dom::Element(element("p", &[], vec![Dom::Text(emoji.into())]))),
+            _ => content.insert(0, Dom::Element(element("p", &[], vec![Dom::Text(emoji)]))),
         }
     }
     adf("panel", ("panel-type", kind), content)
@@ -329,12 +368,63 @@ mod tests {
             )
         };
         let lines = |state: &str| {
-            super::property_lines(&format!(
+            convert(&format!(
                 "<article class=\"page\"><h1 class=\"page-title\">Water</h1><table class=\"properties\"><tbody>{}</tbody></table><div class=\"page-body\"></div></article>",
                 row(state)
             ))
+            .properties
         };
         assert_eq!((lines("on").as_str(), lines("off").as_str()), ("# Water\n\nPaid: Yes\n", "# Water\n\nPaid: No\n"));
+    }
+
+    #[test]
+    fn callouts_keep_every_emoji() {
+        let text = |callout: &str| wikicraft_doc_model::text::plain_text(&page(callout).doc).trim().to_string();
+        for emoji in ["ℹ️", "1️⃣", "™️", "🇨🇭"] {
+            assert_eq!(text(&callout("blue_background", emoji)), format!("{emoji} Read this"));
+        }
+        for name in ["light-bulb", "https://notion.example/x.png"] {
+            assert_eq!(text(&callout("blue_background", name)), "Read this");
+        }
+        // without the attribute of the callout, the icon itself has the emoji
+        for icon in ["<span class=\"icon\" data-emoji=\"ℹ️\"></span>", "<span class=\"icon\">ℹ️</span>"] {
+            let callout = format!("<aside class=\"callout\"><div>{icon}</div><div><p>Read this</p></div></aside>");
+            assert_eq!(text(&callout), "ℹ️ Read this");
+        }
+    }
+
+    #[test]
+    fn links_in_lines_of_their_own_come_once_and_without_icons() {
+        let toggle = |link: &str| {
+            let p = page(&format!("<details class=\"toggle\"><summary>See {link}</summary><div class=\"indented\"><p>Hidden</p></div></details>"));
+            p.doc.content[0].content[1].to_json().to_string()
+        };
+        let s = toggle("<a href=\"T/plan.docx\"><span class=\"icon\"><img class=\"icon\" src=\"https://notion.example/icons/x.svg\"/></span>the plan</a>");
+        assert!(s.contains("T/plan.docx") && !s.contains("icons/x.svg"), "{s}");
+        let s = toggle("<a href=\"T/plan.docx\"><img src=\"T/plan.png\"/>the plan</a>");
+        assert_eq!((s.matches("T/plan.png").count(), s.matches("the plan").count()), (1, 1), "{s}");
+    }
+
+    #[test]
+    fn comments_keep_the_text_beside_a_file() {
+        let html = "<html><body><article class=\"page\"><h1 class=\"page-title\">Sample</h1><div class=\"page-body\"><p>Text</p></div></article>\
+             <ul class=\"toggle\"><li><div><span class=\"user\"><b>Ada Example</b> <time>Oct 13, 2026, 11:30 AM</time></span></div>\
+             <div>Read <a href=\"https://example.com/\">this</a> first <a class=\"url-value\" href=\"S/plan.pdf\"><img class=\"icon\" src=\"https://notion.example/icons/x.svg\"/>plan.pdf</a></div></li></ul></body></html>";
+        let p = convert(html);
+        let doc = &p.discussions[0][0].doc;
+        let s = doc.to_json().to_string();
+        assert_eq!(doc.content.len(), 2, "the text, then the file: {s}");
+        assert_eq!(wikicraft_doc_model::text::plain_text(&doc.content[0]).split_whitespace().collect::<Vec<_>>().join(" "), "Read this first");
+        assert_eq!((s.matches("plan.pdf").count(), s.matches("https://example.com/").count(), s.matches("icons").count()), (2, 1, 0), "{s}");
+    }
+
+    #[test]
+    fn articles_of_other_sites_are_not_from_notion() {
+        let p = convert(
+            "<html><body><article class=\"post page\"><p>Introduction</p><div class=\"page-body\"><p>Text</p></div><p>Closing words</p></article></body></html>",
+        );
+        let s = wikicraft_doc_model::text::plain_text(&p.doc);
+        assert!(s.contains("Introduction") && s.contains("Text") && s.contains("Closing words"), "{s}");
     }
 
     #[test]
