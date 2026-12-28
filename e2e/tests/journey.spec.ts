@@ -2126,6 +2126,53 @@ test('a board wider than the page has a scrollbar that stays in view', async ({ 
   await ctx.close()
 })
 
+test('a properties report with many columns scrolls sideways instead of squeezing them', async ({ browser }) => {
+  const ctx = await browser.newContext({ storageState: ownerState })
+  const headers = { 'x-wikicraft': '1' }
+  const create = async (title: string, parentId?: string) => {
+    const r = await ctx.request.post('/api/pages', { headers, data: { spaceKey: 'PRODUCT', title, parentId, markdown: title } })
+    expect(r.status()).toBe(201)
+    return (await r.json()).id as string
+  }
+  const parent = await create('Device comparison')
+  const names = Array.from({ length: 16 }, (_, i) => `Criterion ${i + 1}`)
+  for (const title of ['Model A', 'Model B']) {
+    const id = await create(title, parent)
+    const properties = names.map((key, i) => ({ key, type: 'select', value: i % 2 ? 'Internationalisation' : 'Yes' }))
+    expect((await ctx.request.put(`/api/pages/${id}/properties`, { headers, data: { properties } })).ok()).toBe(true)
+  }
+  const views = JSON.stringify([
+    { name: 'All', headings: names.join(', ') },
+    { name: 'Few', headings: names.slice(0, 3).join(', ') },
+  ])
+  await ctx.request.put(`/api/pages/${parent}/content`, { headers, data: { content: { type: 'doc', content: [{ type: 'macro', attrs: { name: 'detailssummary', params: { parent: '@self', views } } }] } } })
+
+  const page = await ctx.newPage()
+  await page.goto(`/pages/${parent}`)
+  const wrap = page.locator('[data-macro="detailssummary"] .macro-table-wrap')
+  const bar = page.locator('.table-scrollbar')
+  const wider = () => wrap.evaluate((el) => el.scrollWidth - el.clientWidth)
+  await expect(wrap.locator('tbody tr')).toHaveCount(2)
+  await expect(wrap.getByRole('columnheader')).toHaveCount(17)
+  const widths = await wrap.getByRole('columnheader').evaluateAll((cells) => cells.map((c) => c.getBoundingClientRect().width))
+  expect(Math.round(Math.min(...widths))).toBeGreaterThanOrEqual(128)
+  expect(await wider()).toBeGreaterThan(500)
+  await expect(bar).toBeVisible()
+  // no label reaches into the next cell
+  const spill = await wrap.locator('.board-tag').evaluateAll((tags) => tags.filter((t) => {
+    const cell = t.closest('td')!.getBoundingClientRect()
+    return t.scrollWidth > t.clientWidth || t.getBoundingClientRect().right > cell.right
+  }).length)
+  expect(spill).toBe(0)
+
+  // a few columns share the width of the page, as before
+  await page.getByRole('tab', { name: 'Few' }).click()
+  await expect(wrap.getByRole('columnheader')).toHaveCount(4)
+  expect(await wider()).toBe(0)
+  await expect(bar).toHaveCount(0)
+  await ctx.close()
+})
+
 test('a multi-select property takes several labels, and a board shows the page in the column of each', async ({ browser }) => {
   const ctx = await browser.newContext({ storageState: ownerState })
   const headers = { 'x-wikicraft': '1' }

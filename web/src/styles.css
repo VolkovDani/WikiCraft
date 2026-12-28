@@ -269,7 +269,7 @@ table.list tr:hover td { background: var(--bg-soft); }
 .table-scrollbar { position: fixed; z-index: 3; height: 12px; padding: 2px 0; background: var(--bg-soft); border-radius: 6px; touch-action: none; user-select: none; }
 .table-scrollbar-thumb { position: absolute; top: 2px; bottom: 2px; border-radius: 4px; background: var(--text-faint); opacity: .55; }
 .table-scrollbar:hover > .table-scrollbar-thumb, .table-scrollbar[data-dragging] > .table-scrollbar-thumb { opacity: 1; }
-@media (hover: hover) and (pointer: fine) { .ProseMirror .tableWrapper, .props-board { scrollbar-width: none; } }
+@media (hover: hover) and (pointer: fine) { .ProseMirror .tableWrapper, .props-board, .macro-table-wrap.wide { scrollbar-width: none; } }
 @media not all and (hover: hover) and (pointer: fine) { .table-scrollbar { display: none; } }
 /* readers sort by a column: a sorted copy stands in for the table */
 .tableWrapper[data-sorted] > table:not(.table-sorted-copy) { display: none; }
@@ -520,6 +520,7 @@ button.menu-item { width: 100%; border: 0; background: none; font: inherit; colo
   .page-wrap { max-width: none; padding: 0; }
   .page-title { font-size: 26pt; }
   .ProseMirror pre { white-space: pre-wrap; }
+  .macro-table { min-width: 0 !important; }
   .callout, .block-card, pre, table, img { break-inside: avoid; }
   a[href^="http"]::after { content: " (" attr(href) ")"; font-size: 9pt; color: #666; }
 }
@@ -1032,7 +1033,7 @@ button.page-prop-key-btn:hover, button.page-prop-key-btn:focus-visible { backgro
 .board-count { font-size: 13px; color: color-mix(in srgb, var(--lc) 45%, var(--text)); }
 .board-tag { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 1px 7px; border-radius: 4px; font-size: 12.5px; line-height: 1.55; background: color-mix(in srgb, var(--lc) 24%, var(--bg)); color: color-mix(in srgb, var(--lc) 35%, var(--text)); }
 .props-board-col header .board-tag { border-radius: 999px; padding: 2px 10px 2px 8px; font-size: 13.5px; font-weight: 500; }
-.macro-table .board-tag { margin: 1px 5px 1px 0; }
+.macro-table .board-tag { margin: 1px 5px 1px 0; overflow-wrap: anywhere; }
 .board-tag i { width: 8px; height: 8px; border-radius: 50%; background: var(--lc); flex: none; }
 .props-board-card { position: relative; display: flex; flex-direction: column; gap: 7px; background: var(--bg); border-radius: 10px; box-shadow: 0 0 0 1px color-mix(in srgb, var(--text) 8%, transparent), 0 2px 4px rgb(0 0 0 / 0.05); padding: 10px 12px 11px; margin-bottom: 8px; overflow-wrap: anywhere; }
 .props-board-card:hover { background: color-mix(in srgb, var(--text) 2.5%, var(--bg)); }

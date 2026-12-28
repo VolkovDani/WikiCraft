@@ -237,6 +237,39 @@ function sortRows(rows: ReportRow[], by: string, reverse: boolean) {
   })
 }
 
+/** A scrollbar that stays in view for a board or table wider than the page: the browser's own is
+ *  below the last row, often out of the window. */
+function useScrollbar() {
+  const box = useRef<HTMLDivElement>(null)
+  const checkWidth = useRef(() => {})
+  useEffect(() => {
+    const el = box.current!
+    const bar = new TableScrollbar(el)
+    checkWidth.current = () => bar.setActive(el.scrollWidth > el.clientWidth + 1)
+    const size = new ResizeObserver(() => checkWidth.current())
+    size.observe(el)
+    return () => {
+      size.disconnect()
+      bar.destroy()
+    }
+  }, [])
+  // columns come and go in a board or table of the same size
+  useEffect(() => checkWidth.current())
+  return box
+}
+
+/** The columns of a table share the width of the page; when that leaves less than this (px) for
+ *  each, the table scrolls sideways. */
+const MIN_COLUMN = 128
+
+function WideTable({ columns, children }: { columns: number; children: React.ReactNode }) {
+  return (
+    <div className="macro-table-wrap wide" ref={useScrollbar()}>
+      <table className="macro-table" style={{ minWidth: columns * MIN_COLUMN }}>{children}</table>
+    </div>
+  )
+}
+
 /** A properties report as a board: a column for each value of the property `group`. Moving a
  *  card to another column gives its page that value. `first` orders the columns and can give
  *  them a colour (`Done:green`). */
@@ -293,22 +326,7 @@ function PropertiesBoard({ rows, group, first, hidden, hideEmpty, fields, colors
     }
     await qc.invalidateQueries({ queryKey })
   }
-  // the browser's own scrollbar is below the longest column, often out of view
-  const board = useRef<HTMLDivElement>(null)
-  const checkWidth = useRef(() => {})
-  useEffect(() => {
-    const el = board.current!
-    const bar = new TableScrollbar(el)
-    checkWidth.current = () => bar.setActive(el.scrollWidth > el.clientWidth + 1)
-    const size = new ResizeObserver(() => checkWidth.current())
-    size.observe(el)
-    return () => {
-      size.disconnect()
-      bar.destroy()
-    }
-  }, [])
-  // columns come and go in a board of the same size
-  useEffect(() => checkWidth.current())
+  const board = useScrollbar()
   return (
     <div className="props-board" ref={board}>
       {shown.map(({ name, color }) => {
@@ -535,26 +553,24 @@ function PropertiesReport({ id, params, page, onParams }: { id?: string; params:
           queryKey={queryKey}
         />
       ) : (
-        <div className="macro-table-wrap">
-          <table className="macro-table">
-            <thead>
-              <tr>
-                <th>{params.firstcolumn || tr('Title')}</th>
-                {columns.map((c) => (
-                  <th key={c}>{c}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((r) => (
-                <tr key={r.page.id}>
-                  <td><Link to={`/pages/${r.page.id}`}>{r.page.title}</Link></td>
-                  {columns.map((c) => <td key={c}><ReportValue row={r} col={c} list={lists.has(c)} colors={colors} /></td>)}
-                </tr>
+        <WideTable columns={columns.length + 1}>
+          <thead>
+            <tr>
+              <th>{params.firstcolumn || tr('Title')}</th>
+              {columns.map((c) => (
+                <th key={c}>{c}</th>
               ))}
-            </tbody>
-          </table>
-        </div>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((r) => (
+              <tr key={r.page.id}>
+                <td><Link to={`/pages/${r.page.id}`}>{r.page.title}</Link></td>
+                {columns.map((c) => <td key={c}><ReportValue row={r} col={c} list={lists.has(c)} colors={colors} /></td>)}
+              </tr>
+            ))}
+          </tbody>
+        </WideTable>
       )}
     </>
   )
