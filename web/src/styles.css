@@ -292,7 +292,7 @@ table.list tr:hover td { background: var(--bg-soft); }
 .ProseMirror ul[data-type="taskList"] li > div { flex: 1; }
 .ProseMirror ul[data-type="taskList"] li[data-checked="true"] > div { color: var(--text-faint); text-decoration: line-through; }
 .ProseMirror .details { border: 1px solid var(--border); border-radius: 8px; padding: 6px 12px; margin: .8em 0; display: flex; gap: 6px; }
-.ProseMirror .details > button { background: none; border: 0; cursor: pointer; color: var(--text-faint); padding: 0; width: 18px; }
+.ProseMirror .details > button { background: none; border: 0; cursor: pointer; color: var(--text-faint); padding: 0; width: 18px; align-self: flex-start; line-height: inherit; }
 .ProseMirror .details > button::before { content: '▸'; }
 .ProseMirror .details.is-open > button::before { content: '▾'; }
 .ProseMirror .details > div { flex: 1; }
