@@ -50,6 +50,94 @@ fn page(title: &str, properties: &str, body: &str, comments: &str) -> String {
     )
 }
 
+/// One comment; `body` is what follows its author line.
+fn comment(name: &str, time: &str, body: &str) -> String {
+    let initial = &name[..1];
+    format!(
+        "<li><div><span class=\"user\" style=\"padding:0.2em\"><span class=\"icon text-icon user-icon\"><span class=\"user-icon-inner\">{initial}</span></span>\
+         <span><b>{name}</b> <time style=\"font-size:0.8em\">{time}</time></span></span></div>{body}</li>"
+    )
+}
+
+fn sample_with_comments() -> Vec<u8> {
+    let id = "1".repeat(32);
+    let first = comment(
+        "Ada Example",
+        "Oct 13, 2026, 11:30 AM",
+        "<div style=\"padding:0.2em\">The plan is ready.<br/>Please read it, <span class=\"user\">@Ben Sample</span></div>\
+         <div style=\"padding:0.3em\"><a href=\"Launch/Plan.docx\" class=\"url-value\">Plan.docx</a><a href=\"Launch/budget.pdf\" class=\"url-value\">budget.pdf</a></div>",
+    );
+    let reply = comment("Ben Sample", "Oct 14, 2026, 9:05 PM", "<div style=\"padding:0.2em\">Looks good</div><div style=\"padding:0.3em\"></div>");
+    let second = comment("Ada Example", "Oct 15, 2026, 8:00 AM", "<div style=\"padding:0.2em\">Another topic</div><div style=\"padding:0.3em\"></div>");
+    let html = page(
+        "Launch",
+        "",
+        "<p>Body text</p>",
+        &format!("<div><ul class=\"toggle\">{first}{reply}</ul></div><hr/><div><ul class=\"toggle\">{second}</ul></div><hr/>"),
+    );
+    zip(&[(&format!("Launch {id}.html"), html.as_bytes()), ("Launch/Plan.docx", b"PK not really a Word file"), ("Launch/budget.pdf", b"%PDF-1.4 budget")])
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn page_comments_keep_authors_times_replies_and_files() {
+    let app = common::spawn().await;
+    let owner = app.setup().await;
+    app.post(&owner, "/spaces", json!({"key": "NHTML", "name": "From Notion"})).await;
+    // Notion writes the times of whoever exports, without a zone: the importing user's applies
+    sqlx::query("UPDATE users SET timezone = 'Europe/Zurich'").execute(&app.state.db).await.unwrap();
+    let res = upload(&app, &owner, "NHTML", sample_with_comments()).await;
+    assert_eq!(res["pages"], 1, "a Word file in a comment is a file, not a page: {res}");
+    assert_eq!(res["attachments"], 2, "{res}");
+    let id = pages(&app, &owner, "NHTML").await["Launch"].clone();
+
+    // the comments are no longer part of the text
+    let (_, p) = app.get(&owner, &format!("/pages/{id}")).await;
+    let s = p["content"].to_string();
+    assert!(s.contains("Body text"), "{s}");
+    for unwanted in ["Page comments", "Ada Example", "Looks good", "Plan.docx"] {
+        assert!(!s.contains(unwanted), "{unwanted} in the text: {s}");
+    }
+
+    let (_, comments) = app.get(&owner, &format!("/pages/{id}/comments")).await;
+    let c = comments.as_array().unwrap();
+    assert_eq!(c.len(), 3, "{comments}");
+    assert_eq!(c[0]["authorName"], "Ada Example");
+    assert_eq!(c[0]["createdAt"], "2026-10-13T09:30:00Z");
+    let s = c[0]["content"].to_string();
+    assert!(s.contains("The plan is ready.") && s.contains("@Ben Sample") && s.contains("\"hardBreak\""), "{s}");
+    assert_eq!(s.matches("/api/attachments/").count(), 2, "{s}");
+    assert_eq!(c[0]["content"]["content"].as_array().unwrap().len(), 3, "each file in a line of its own: {s}");
+    assert_eq!((&c[1]["authorName"], &c[1]["parentId"]), (&json!("Ben Sample"), &c[0]["id"]));
+    assert_eq!((&c[2]["authorName"], &c[2]["parentId"]), (&json!("Ada Example"), &Value::Null));
+    assert_eq!(c[0]["authorId"], c[2]["authorId"], "one account per person");
+
+    // the authors can't sign in, like those of a Confluence import, and are found again
+    let count = "SELECT count(*) FROM users WHERE status = 'placeholder' AND external_ref LIKE 'notion:%'";
+    assert_eq!(sqlx::query_scalar::<_, i64>(count).fetch_one(&app.state.db).await.unwrap(), 2);
+    app.post(&owner, "/spaces", json!({"key": "AGAIN", "name": "Again"})).await;
+    upload(&app, &owner, "AGAIN", sample_with_comments()).await;
+    assert_eq!(sqlx::query_scalar::<_, i64>(count).fetch_one(&app.state.db).await.unwrap(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_administrators_import_comments_in_the_name_of_others() {
+    let app = common::spawn().await;
+    let owner = app.setup().await;
+    let (eve, _) = app.user(&owner, "eve@acme.test", "member").await;
+    assert_eq!(app.post(&eve, "/spaces", json!({"key": "EVE", "name": "Eve's"})).await.0, 201);
+    upload(&app, &eve, "EVE", sample_with_comments()).await;
+    let id = pages(&app, &eve, "EVE").await["Launch"].clone();
+    let (_, comments) = app.get(&eve, &format!("/pages/{id}/comments")).await;
+    let c = comments.as_array().unwrap();
+    assert_eq!(c.len(), 3, "{comments}");
+    for (c, first_line) in c.iter().zip(["Ada Example, Oct 13, 2026, 11:30 AM", "Ben Sample, Oct 14, 2026, 9:05 PM", "Ada Example, Oct 15, 2026, 8:00 AM"]) {
+        assert_eq!(c["authorName"], "eve", "{c}");
+        assert_eq!(c["content"]["content"][0]["content"][0]["text"], first_line, "{c}");
+    }
+    assert_eq!(c[1]["parentId"], c[0]["id"]);
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM users WHERE status = 'placeholder'").fetch_one(&app.state.db).await.unwrap(), 0);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn files_of_a_database_row_are_attached_to_its_page() {
     let app = common::spawn().await;

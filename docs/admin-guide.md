@@ -102,6 +102,9 @@ else is configured afterwards:
   and a running one at its next step (a cancelled restore removes the half-restored space).
   **Retry** runs a failed or cancelled job again; its upload is kept 7 days for that. A retried
   Confluence import runs as an update import, so it carries on instead of duplicating pages.
+  From Notion, export as HTML to get the comments too (*Markdown & CSV* leaves them out). When an
+  administrator imports them, their authors get accounts nobody can sign in to, as with a
+  Confluence import; anybody else's import has them as their own comments that name the author.
 
 ## People and access
 

@@ -18,6 +18,8 @@ pub struct HtmlPage {
     pub parent_href: Option<String>,
     /// Confluence HTML export: files listed below the page, as (href, file name).
     pub attachments: Vec<(String, String)>,
+    /// Notion HTML export: the discussions below the page.
+    pub discussions: Vec<Vec<notion_html::Comment>>,
 }
 
 /// Plain HTML has no Confluence references to resolve.
@@ -123,6 +125,11 @@ fn cleaned(el: &Element, drop_chrome: bool) -> Element {
     Element { name: el.name.clone(), attrs: el.attrs.clone(), children }
 }
 
+/// The document for an element that is content as a whole.
+pub(crate) fn convert_content(el: &Element) -> Node {
+    storage::convert_element(&cleaned(el, false), &NoRefs, &mut Stats::default())
+}
+
 pub(crate) fn parse(src: &str) -> Element {
     dom::parse(&strip_raw(src)).0
 }
@@ -197,7 +204,7 @@ pub fn convert(src: &str) -> HtmlPage {
             }
         }
     }
-    HtmlPage { title: title.map(|t| t.chars().take(255).collect()), doc, parent_href, attachments }
+    HtmlPage { title: title.map(|t| t.chars().take(255).collect()), doc, parent_href, attachments, discussions: notion_html::discussions(&root) }
 }
 
 #[cfg(test)]

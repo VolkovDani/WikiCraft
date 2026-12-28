@@ -401,6 +401,7 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
     };
     let html_files: Vec<(String, Bytes)> = files.iter().filter(|(n, _)| is_html(n)).cloned().collect();
     let mut html_meta: HashMap<String, (Option<String>, Vec<(String, String)>)> = HashMap::new();
+    let mut discussions: HashMap<String, Vec<Vec<crate::notion_html::Comment>>> = HashMap::new();
     if !html_files.is_empty() {
         let pages = tokio::task::spawn_blocking(move || {
             html_files.into_iter().map(|(n, d)| (n, crate::html_import::convert(&String::from_utf8_lossy(&d)))).collect::<Vec<_>>()
@@ -409,6 +410,9 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
         .map_err(|e| ApiError::Internal(e.into()))?;
         for (name, p) in pages {
             word.insert(name.clone(), (p.title, p.doc));
+            if !p.discussions.is_empty() {
+                discussions.insert(name.clone(), p.discussions);
+            }
             html_meta.insert(name, (p.parent_href, p.attachments));
         }
     }
@@ -826,7 +830,14 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
             .or_else(|| assets.iter().find(|(k, _)| k.ends_with(&format!("/{decoded}")) || **k == decoded))
             .map(|(k, v)| (k.clone(), v.clone()))
     };
+    let mut discussions: HashMap<Uuid, Vec<Vec<crate::notion_html::Comment>>> =
+        discussions.into_iter().filter_map(|(n, d)| path_index.get(&n).map(|id| (*id, d))).collect();
+    let mut comment_authors: HashMap<String, Uuid> = HashMap::new();
     for (id, dir, mut doc) in pending_docs {
+        // the comments' files and links are handled with those of the text
+        let mut discussions = discussions.remove(&id).unwrap_or_default();
+        let blocks = doc.content.len();
+        doc.content.extend(discussions.iter_mut().flatten().map(|c| std::mem::take(&mut c.doc)));
         // file names the page lists for its attachments (Confluence HTML export)
         let listed: Vec<(String, String)> = html_pages.get(&id).map(|n| html_meta[*n].1.clone()).unwrap_or_default();
         let names: HashMap<String, String> = listed.iter().map(|(h, n)| (local_target(&dir, h), n.clone())).collect();
@@ -931,6 +942,10 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
                 }
             }
         });
+        for (c, d) in discussions.iter_mut().flatten().zip(doc.content.split_off(blocks)) {
+            c.doc = d;
+        }
+        import_discussions(state, user, id, discussions, &mut comment_authors).await?;
         sqlx::query("UPDATE pages SET content = $2, text_content = $3 WHERE id = $1")
             .bind(id)
             .bind(doc.to_json())
@@ -1015,6 +1030,91 @@ fn relation_value(pages: &[(String, Option<Uuid>)], list: bool) -> (&'static str
             ("multiselect", json!(labels.collect::<Vec<_>>()))
         }
     }
+}
+
+/// The comments of a page of Notion's HTML export. As in a Confluence import, an author gets an
+/// account that can't sign in and that administrators can merge into the person's own. Only
+/// administrators write in the name of others that way: anybody else's import has the comments
+/// as their own, below the author's name and the time.
+async fn import_discussions(
+    state: &AppState,
+    user: &User,
+    page: Uuid,
+    discussions: Vec<Vec<crate::notion_html::Comment>>,
+    authors: &mut HashMap<String, Uuid>,
+) -> ApiResult<()> {
+    if discussions.is_empty() {
+        return Ok(());
+    }
+    // the times are those of whoever exported: taken to be in the time zone of the importing user
+    let zone: String = sqlx::query_scalar(
+        "SELECT COALESCE(z.name, 'UTC') FROM users u JOIN workspaces w ON w.id = u.workspace_id
+           LEFT JOIN pg_timezone_names z ON z.name = COALESCE(u.timezone, NULLIF(w.settings->>'timeZone', '')) WHERE u.id = $1",
+    )
+    .bind(user.id)
+    .fetch_one(&state.db)
+    .await?;
+    for discussion in discussions {
+        let mut first: Option<Uuid> = None;
+        for mut c in discussion {
+            let (author, time) = if user.is_admin() {
+                let author = match authors.get(&c.author) {
+                    Some(id) => *id,
+                    None => {
+                        let id = notion_author(state, user, &c.author).await?;
+                        authors.insert(c.author.clone(), id);
+                        id
+                    }
+                };
+                let time = notion_time(&c.time);
+                if time.is_none() {
+                    c.doc.content.insert(0, Node::paragraph(vec![Node::text(c.time.clone())]));
+                }
+                (author, time)
+            } else {
+                c.doc.content.insert(0, Node::paragraph(vec![Node::text(format!("{}, {}", c.author, c.time))]));
+                (user.id, None)
+            };
+            let id = new_id();
+            sqlx::query(
+                "INSERT INTO comments (id, page_id, parent_id, author_id, content, text_content, created_at, updated_at)
+                 SELECT $1, $2, $3, $4, $5, $6, t.at, t.at FROM (SELECT COALESCE($7::timestamp AT TIME ZONE $8, clock_timestamp()) AS at) t",
+            )
+            .bind(id)
+            .bind(page)
+            .bind(first)
+            .bind(author)
+            .bind(c.doc.to_json())
+            .bind(wikicraft_doc_model::text::plain_text(&c.doc))
+            .bind(time)
+            .bind(&zone)
+            .execute(&state.db)
+            .await?;
+            first.get_or_insert(id);
+        }
+    }
+    Ok(())
+}
+
+/// The account for the author of a comment in a Notion export, known by name only.
+async fn notion_author(state: &AppState, user: &User, name: &str) -> ApiResult<Uuid> {
+    let name: String = name.chars().take(200).collect();
+    let id = sqlx::query_scalar(
+        "INSERT INTO users (id, workspace_id, name, role, status, external_ref) VALUES ($1, $2, $3, 'member', 'placeholder', $4)
+         ON CONFLICT (workspace_id, external_ref) WHERE external_ref IS NOT NULL DO UPDATE SET external_ref = EXCLUDED.external_ref RETURNING id",
+    )
+    .bind(new_id())
+    .bind(user.workspace_id)
+    .bind(&name)
+    .bind(format!("notion:{}", name.to_lowercase()))
+    .fetch_one(&state.db)
+    .await?;
+    Ok(id)
+}
+
+/// `Oct 13, 2026, 11:30 AM`
+fn notion_time(v: &str) -> Option<chrono::NaiveDateTime> {
+    ["%b %d, %Y, %I:%M %p", "%B %d, %Y, %I:%M %p", "%b %d, %Y, %H:%M", "%B %d, %Y, %H:%M"].iter().find_map(|f| chrono::NaiveDateTime::parse_from_str(v, f).ok())
 }
 
 /// The files in the "Files & media" properties of a Notion database row. Notion writes them as

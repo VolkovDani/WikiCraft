@@ -1,10 +1,20 @@
 //! What is particular to the pages of Notion's HTML export: the blocks that plain HTML has no
-//! element for (callouts, toggles, to-do lists) and the files of a database row. The blocks are
-//! rewritten to the elements Confluence has for them, so that one converter handles both.
+//! element for (callouts, toggles, to-do lists), the files of a database row and the page's
+//! comments. The blocks are rewritten to the elements Confluence has for them, so that one
+//! converter handles both.
 
 use wikicraft_confluence::dom::{Dom, Element};
+use wikicraft_doc_model::Node;
 
-use crate::html_import::{find, find_all, has_class, parse, text_of};
+use crate::html_import::{convert_content, find, find_all, has_class, parse, text_of};
+
+/// A comment on a page. The export has only the name of its author, and the time as text in the
+/// time zone of whoever exported.
+pub struct Comment {
+    pub author: String,
+    pub time: String,
+    pub doc: Node,
+}
 
 /// The `<article>` of a page of Notion's export.
 pub fn article(root: &Element) -> Option<&Element> {
@@ -48,6 +58,39 @@ pub fn property_lines(src: &str) -> String {
         }
     }
     out
+}
+
+/// The discussions below the page: each its first comment and the replies to it.
+pub fn discussions(root: &Element) -> Vec<Vec<Comment>> {
+    // a toggle list in the page's text can look alike: only what is outside of it counts
+    fn lists<'a>(el: &'a Element, page: &Element, out: &mut Vec<&'a Element>) {
+        for c in el.elements().filter(|c| !std::ptr::eq(*c, page)) {
+            if c.name == "ul" && has_class(c, "toggle") { out.push(c) } else { lists(c, page, out) }
+        }
+    }
+    let Some(page) = article(root) else { return vec![] };
+    let mut found = Vec::new();
+    lists(root, page, &mut found);
+    found.into_iter().map(|l| l.children_named("li").filter_map(comment).collect::<Vec<_>>()).filter(|d| !d.is_empty()).collect()
+}
+
+/// `<li>`: who and when, then the text and the files.
+fn comment(li: &Element) -> Option<Comment> {
+    let mut parts = li.elements();
+    let head = parts.next()?;
+    let author = text_of(find(head, &|e| e.name == "b")?);
+    let time = text_of(find(head, &|e| e.name == "time")?);
+    let mut children = Vec::new();
+    for part in parts {
+        if find(part, &|e| has_class(e, "url-value")).is_some() {
+            children.extend(links_in_lines(part));
+        } else if !part.children.is_empty() {
+            children.push(Dom::Element(element("p", &[], rewritten(part).children)));
+        }
+    }
+    let doc = convert_content(&element("div", &[], children));
+    let empty = doc.content.iter().all(|n| n.content.is_empty() && n.kind == "paragraph");
+    (!author.is_empty() && !empty).then_some(Comment { author, time, doc })
 }
 
 /// The links and pictures in `el`, each in a paragraph of its own.
@@ -248,5 +291,12 @@ mod tests {
         let s = p.doc.to_json().to_string();
         assert!(s.contains("Row.html") && !s.contains("app.notion.com"), "{s}");
         assert!(!s.contains("Open"), "properties are not text: {s}");
+    }
+
+    #[test]
+    fn toggle_lists_in_the_text_are_no_comments() {
+        let p = page("<ul class=\"toggle\"><li><div><b>Ada Example</b> <time>Oct 1, 2026, 1:00 PM</time></div><div>Text</div></li></ul>");
+        assert!(p.discussions.is_empty());
+        assert!(p.doc.to_json().to_string().contains("Ada Example"));
     }
 }
