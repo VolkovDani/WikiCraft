@@ -207,9 +207,15 @@ function valuesOf(r: ReportRow, group: string, list: boolean) {
   return list && text ? parts(text) : [text]
 }
 
+/** Adds a column at the end, but before the pages without a value when these are last. */
+function withColumn(columns: BoardColumn[], column: BoardColumn) {
+  const end = columns.at(-1)?.name === '' ? columns.length - 1 : columns.length
+  return [...columns.slice(0, end), column, ...columns.slice(end)]
+}
+
 /** The board's columns: `first` (each may end in `:colour`), then the other values in use. */
 function boardColumns(rows: ReportRow[], group: string, first: string[]) {
-  const columns = first.map((f) => {
+  let columns: BoardColumn[] = first.map((f) => {
     const color = BOARD_COLORS.find((c) => f.toLowerCase().endsWith(`:${c}`))
     const name = color ? f.slice(0, -color.length - 1).trim() : f
     return same(name, NO_VALUE) ? { name: '', color: color ?? 'gray' } : { name, color: color ?? boardColor(name) }
@@ -217,9 +223,17 @@ function boardColumns(rows: ReportRow[], group: string, first: string[]) {
   const list = isList(rows, group)
   const values = rows.flatMap((r) => valuesOf(r, group, list))
   for (const v of [...new Set(values)].sort((a, b) => Number(!a) - Number(!b) || a.localeCompare(b, undefined, { numeric: true }))) {
-    if (!columns.some((c) => same(c.name, v))) columns.push({ name: v, color: v ? boardColor(v) : 'gray' })
+    if (!columns.some((c) => same(c.name, v))) columns = withColumn(columns, { name: v, color: v ? boardColor(v) : 'gray' })
   }
   return columns
+}
+
+/** The groups a view shows, each with its rows. */
+function groupRows(rows: ReportRow[], group: string, first: string[], hidden: string[], hideEmpty: boolean) {
+  const list = isList(rows, group)
+  return boardColumns(rows, group, first)
+    .map((c) => ({ ...c, rows: rows.filter((r) => valuesOf(r, group, list).some((v) => same(v, c.name))) }))
+    .filter((c) => !hidden.some((h) => same(h, c.name || NO_VALUE)) && !(hideEmpty && !c.rows.length))
 }
 
 /** Rows in the order of a property; pages without it come last. */
@@ -288,7 +302,7 @@ function PropertiesBoard({ rows, group, first, hidden, hideEmpty, fields, colors
   const moveCol = (to: string) => {
     if (draggedCol !== null && draggedCol !== to) onColumns?.(placed(columns, names.indexOf(draggedCol), names.indexOf(to)))
   }
-  const shown = columns.filter((c) => !hidden.some((h) => same(h, c.name || NO_VALUE)) && !(hideEmpty && !rows.some((r) => isIn(r, c.name))))
+  const shown = groupRows(rows, group, first, hidden, hideEmpty)
   // people, linked pages and values from a table in the page can't be set by moving a card,
   // nor those of a page the reader can't edit
   const movable = (r: ReportRow) => {
@@ -329,8 +343,7 @@ function PropertiesBoard({ rows, group, first, hidden, hideEmpty, fields, colors
   const board = useScrollbar()
   return (
     <div className="props-board" ref={board}>
-      {shown.map(({ name, color }) => {
-        const cards = rows.filter((r) => isIn(r, name))
+      {shown.map(({ name, color, rows: cards }) => {
         return (
           <section
             key={name}
@@ -391,8 +404,64 @@ function PropertiesBoard({ rows, group, first, hidden, hideEmpty, fields, colors
   )
 }
 
+/** A properties report as a table. With a `group` it has a section for each value, which folds;
+ *  what a reader folds is remembered in the browser under `memory`. */
+function PropertiesTable({ rows, columns, title, group, groups, colors, memory }: { rows: ReportRow[]; columns: string[]; title: string; group: string; groups: ReturnType<typeof groupRows>; colors: LabelColors; memory?: string }) {
+  const [closed, setClosed] = useState<string[]>(() => {
+    try {
+      return JSON.parse((memory && localStorage.getItem(memory)) || '[]') as string[]
+    } catch {
+      return []
+    }
+  })
+  const key = (name: string) => `${group}=${name}`.toLowerCase()
+  const toggle = (name: string) => {
+    const next = closed.includes(key(name)) ? closed.filter((c) => c !== key(name)) : [...closed, key(name)]
+    setClosed(next)
+    if (memory) localStorage.setItem(memory, JSON.stringify(next))
+  }
+  const lists = new Set(columns.filter((c) => isList(rows, c)))
+  const line = (r: ReportRow) => (
+    <tr key={r.page.id} className="table-row">
+      <td><Link to={`/pages/${r.page.id}`}>{r.page.title}</Link></td>
+      {columns.map((c) => <td key={c}><ReportValue row={r} col={c} list={lists.has(c)} colors={colors} /></td>)}
+    </tr>
+  )
+  return (
+    <WideTable columns={columns.length + 1}>
+      <thead>
+        <tr>
+          <th>{title}</th>
+          {columns.map((c) => (
+            <th key={c}>{c}</th>
+          ))}
+        </tr>
+      </thead>
+      {!group ? <tbody>{rows.map(line)}</tbody> : groups.map((g) => {
+        const open = !closed.includes(key(g.name))
+        return (
+          <tbody key={g.name}>
+            <tr className="table-group">
+              <th scope="rowgroup" colSpan={columns.length + 1} data-color={g.color}>
+                <div>
+                  <button aria-expanded={open} onClick={() => toggle(g.name)}><ChevronRight size={15} aria-hidden="true" /><BoardTag text={g.name || tr('No value')} color={g.color} dot /></button>
+                  <span className="board-count">{g.rows.length}</span>
+                </div>
+              </th>
+            </tr>
+            {open && g.rows.map(line)}
+          </tbody>
+        )
+      })}
+    </WideTable>
+  )
+}
+
 /** What a view of a properties report sets; the rest (labels, spaces, parent) is shared by all. */
-const VIEW_KEYS = ['headings', 'where', 'sortBy', 'reverseSort', 'group', 'groupValues', 'groupHidden', 'hideEmpty']
+const VIEW_KEYS = ['headings', 'where', 'sortBy', 'reverseSort', 'layout', 'group', 'groupValues', 'groupHidden', 'hideEmpty']
+
+/** A view with a `group` is a board, unless its layout is a table (with a section for each value). */
+const isBoard = (v: Params) => !!v.group && v.layout !== 'table'
 
 /** The views of a report. The first one is also in the plain parameters, for exports. */
 function reportViews(params: Params): Params[] {
@@ -420,7 +489,7 @@ function plainSource(params: Params): Params {
   return { ...rest, labels: labels.join(', '), spaces: spaces.map((s) => (s === '@SELF' ? '@self' : s)).join(', ') || '@all' }
 }
 
-const viewName = (v: Params) => v.name || (v.group ? tr('Board') : tr('Table'))
+const viewName = (v: Params) => v.name || (isBoard(v) ? tr('Board') : tr('Table'))
 
 function PropertiesReport({ id, params, page, onParams }: { id?: string; params: Params; page: Page | undefined; onParams?: (p: Params) => void }) {
   const views = reportViews(params)
@@ -452,9 +521,10 @@ function PropertiesReport({ id, params, page, onParams }: { id?: string; params:
     placeholderData: (last, query) => last && { ...last, otherFilter: JSON.stringify(query?.queryKey.slice(0, -1)) !== JSON.stringify(queryKey.slice(0, -1)) },
   })
   const headings = csv(view.headings)
-  const columns = headings.length ? headings : (q.data?.columns ?? []).slice(0, 8)
-  const lists = new Set((q.data?.rows ? columns : []).filter((c) => isList(q.data!.rows, c)))
+  // the groups of a table already show the property they are made of
+  const columns = (headings.length ? headings : (q.data?.columns ?? []).slice(0, 8)).filter((c) => !same(c, group))
   const rows = sortRows(q.data?.rows ?? [], (view.sortBy ?? '').trim(), view.reverseSort === 'true')
+  const groups = group ? groupRows(rows, group, csv(view.groupValues), csv(view.groupHidden), view.hideEmpty === 'true') : []
   const detail = [spec.labels.length ? `label: ${spec.labels.join(', ')}` : '', spec.spaces.length ? `in ${spec.spaces.join(', ')}` : '', where ? `where ${where}` : ''].filter(Boolean).join(' · ')
   const boards = views.filter((v) => v.group).map((v) => ({ group: v.group, columns: boardColumns([], v.group, csv(v.groupValues)) }))
   const colors: LabelColors = (property, value) => boards.filter((b) => same(b.group, property)).flatMap((b) => b.columns).find((c) => same(c.name, value))?.color
@@ -508,7 +578,7 @@ function PropertiesReport({ id, params, page, onParams }: { id?: string; params:
                 }}
                 {...(onParams ? tabs(i) : {})}
               >
-                {v.group ? <Columns3 size={14} aria-hidden="true" /> : <Table2 size={14} aria-hidden="true" />}
+                {isBoard(v) ? <Columns3 size={14} aria-hidden="true" /> : <Table2 size={14} aria-hidden="true" />}
                 {viewName(v)}
               </span>
             ))}
@@ -542,7 +612,7 @@ function PropertiesReport({ id, params, page, onParams }: { id?: string; params:
         <div className="spinner" />
       ) : rows.length === 0 && !(group && view.groupValues && q.data) ? (
         <Empty q={q} text={spec.labels.length ? tr('No pages with page properties and this label.') : tr('No pages with matching properties.')} />
-      ) : group ? (
+      ) : isBoard(view) ? (
         <PropertiesBoard
           rows={rows}
           group={group}
@@ -555,25 +625,19 @@ function PropertiesReport({ id, params, page, onParams }: { id?: string; params:
           onColumns={onParams ? (c) => change({ groupValues: columnParam(c) }) : undefined}
           queryKey={queryKey}
         />
+      ) : group && !groups.length ? (
+        <Empty q={q} text={tr('No pages with matching properties.')} />
       ) : (
-        <WideTable columns={columns.length + 1}>
-          <thead>
-            <tr>
-              <th>{params.firstcolumn || tr('Title')}</th>
-              {columns.map((c) => (
-                <th key={c}>{c}</th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((r) => (
-              <tr key={r.page.id}>
-                <td><Link to={`/pages/${r.page.id}`}>{r.page.title}</Link></td>
-                {columns.map((c) => <td key={c}><ReportValue row={r} col={c} list={lists.has(c)} colors={colors} /></td>)}
-              </tr>
-            ))}
-          </tbody>
-        </WideTable>
+        <PropertiesTable
+          key={viewName(view)}
+          rows={rows}
+          columns={columns}
+          title={params.firstcolumn || tr('Title')}
+          group={group}
+          groups={groups}
+          colors={colors}
+          memory={id && `wc-closed-${id}-${viewName(view)}`}
+        />
       )}
     </>
   )
@@ -642,21 +706,22 @@ function ViewSettings({ view, source, known, rows, onChange, onSource, onRemove 
   const [extra, setExtra] = useState('')
   const [cond, setCond] = useState({ key: '', op: '=', value: '' })
   const group = view.group ?? ''
+  const board = isBoard(view)
   const chosen = csv(view.headings)
   const fields = [
     ...chosen.map((name) => ({ name, on: true })),
-    ...known.filter((k) => !chosen.some((c) => same(c, k))).map((name, i) => ({ name, on: !chosen.length && !group && i < 8 })),
+    ...known.filter((k) => !chosen.some((c) => same(c, k))).map((name, i) => ({ name, on: !chosen.length && !board && i < 8 })),
   ].filter((f) => !same(f.name, group))
   const saveFields = (next: typeof fields) => {
     const on = next.filter((f) => f.on)
-    if (on.length || group) onChange({ headings: on.map((f) => f.name).join(', ') })
+    if (on.length || board) onChange({ headings: on.map((f) => f.name).join(', ') })
   }
   const columns = group ? boardColumns(rows, group, csv(view.groupValues)) : []
   const hidden = csv(view.groupHidden)
   const isHidden = (c: BoardColumn) => hidden.some((h) => same(h, c.name || NO_VALUE))
   const addColumn = () => {
     const name = extra.replace(/,/g, ' ').trim()
-    if (name && !columns.some((c) => same(c.name, name))) onChange({ groupValues: columnParam([...columns, { name, color: boardColor(name) }]) })
+    if (name && !columns.some((c) => same(c.name, name))) onChange({ groupValues: columnParam(withColumn(columns, { name, color: boardColor(name) })) })
     setExtra('')
   }
   const filters = (view.where ?? '').split(';').map((x) => x.trim()).filter(Boolean)
@@ -666,7 +731,7 @@ function ViewSettings({ view, source, known, rows, onChange, onSource, onRemove 
     onChange({ where: [...filters, `${cond.key} ${cond.op} ${value}`].join('; ') })
     setCond({ key: '', op: '=', value: '' })
   }
-  const pick = (by: string) => onChange({ group: by, groupValues: '', groupHidden: '', hideEmpty: '' })
+  const pick = (by: string, layout = board ? '' : 'table') => onChange({ group: by, layout: by && layout, groupValues: '', groupHidden: '', hideEmpty: '' })
   const firstSelect = known.find((c) => rows.some((r) => find(r.values, c)?.type === 'select')) ?? known[0] ?? ''
   const field = useReorder(fields, saveFields)
   const column = useReorder(columns, (next) => onChange({ groupValues: columnParam(next) }))
@@ -680,8 +745,8 @@ function ViewSettings({ view, source, known, rows, onChange, onSource, onRemove 
       <>
         <input key={viewName(view)} className="input view-name" aria-label={tr('Name of the view')} defaultValue={viewName(view)} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); e.currentTarget.blur() } }} onBlur={(e) => { const name = e.target.value.trim(); if (name && name !== viewName(view)) onChange({ name }) }} />
         <div className="view-layouts">
-          <button aria-pressed={!group} onClick={() => group && pick('')}><Table2 size={18} />{tr('Table')}</button>
-          <button aria-pressed={!!group} disabled={!group && !firstSelect} onClick={() => !group && pick(firstSelect)}><Columns3 size={18} />{tr('Board')}</button>
+          <button aria-pressed={!board} onClick={() => board && onChange({ layout: 'table' })}><Table2 size={18} />{tr('Table')}</button>
+          <button aria-pressed={board} disabled={!group && !firstSelect} onClick={() => !board && (group ? onChange({ layout: '' }) : pick(firstSelect, ''))}><Columns3 size={18} />{tr('Board')}</button>
         </div>
         {row('fields', <List size={15} />, titles.fields, tr('{count} shown', { count: fields.filter((f) => f.on).length }))}
         {row('group', <Columns3 size={15} />, titles.group, group)}
@@ -725,9 +790,9 @@ function ViewSettings({ view, source, known, rows, onChange, onSource, onRemove 
           ))}
           {group && (
             <div className="view-menu-body">
-              <input className="input" value={extra} onChange={(e) => setExtra(e.target.value)} onBlur={addColumn} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addColumn() } }} aria-label={tr('Add a column')} placeholder={tr('Add a column')} />
+              <input className="input" value={extra} onChange={(e) => setExtra(e.target.value)} onBlur={addColumn} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addColumn() } }} aria-label={board ? tr('Add a column') : tr('Add a group')} placeholder={board ? tr('Add a column') : tr('Add a group')} />
               <label className="row small" style={{ gap: 6 }}>
-                <input type="checkbox" checked={view.hideEmpty === 'true'} onChange={(e) => onChange({ hideEmpty: e.target.checked ? 'true' : '' })} />{' '}{tr('Hide empty columns')}</label>
+                <input type="checkbox" checked={view.hideEmpty === 'true'} onChange={(e) => onChange({ hideEmpty: e.target.checked ? 'true' : '' })} />{' '}{board ? tr('Hide empty columns') : tr('Hide empty groups')}</label>
             </div>
           )}
         </>

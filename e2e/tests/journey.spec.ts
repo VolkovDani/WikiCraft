@@ -2228,6 +2228,122 @@ test('a multi-select property takes several labels, and a board shows the page i
   await ctx.close()
 })
 
+test('a table can be grouped by a property, with a section for each value that folds', async ({ browser }) => {
+  const ctx = await browser.newContext({ storageState: ownerState })
+  const headers = { 'x-wikicraft': '1' }
+  const create = async (title: string, parentId?: string) => {
+    const r = await ctx.request.post('/api/pages', { headers, data: { spaceKey: 'PRODUCT', title, parentId, markdown: title } })
+    expect(r.status()).toBe(201)
+    return (await r.json()).id as string
+  }
+  const parent = await create('Release tasks')
+  const project = await create('Mobile app')
+  const tasks: [string, string | null, string[], number][] = [
+    ['Write the notes', 'Doing', ['Ann'], 3],
+    ['Fix the login', 'Doing', ['Ann', 'Ben'], 1],
+    ['Plan the launch', 'To do', ['Ben'], 2],
+    ['Old idea', 'Dropped', [], 4],
+    ['No status yet', null, [], 5],
+  ]
+  for (const [title, state, team, order] of tasks) {
+    const id = await create(title, parent)
+    const properties = [
+      { key: 'State', type: 'select', value: state },
+      { key: 'Team', type: 'multiselect', value: team },
+      { key: 'Order', type: 'number', value: order },
+      { key: 'Project', type: 'page', value: team.length ? project : null },
+    ]
+    const r = await ctx.request.put(`/api/pages/${id}/properties`, { headers, data: { properties } })
+    expect(r.ok(), await r.text()).toBe(true)
+  }
+  const views = JSON.stringify([
+    { name: 'By state', layout: 'table', group: 'State', groupValues: 'To do:red, Doing:blue, Done:green', groupHidden: 'Dropped', headings: 'State, Team, Order', sortBy: 'Order' },
+    { name: 'Later values', layout: 'table', group: 'State', groupValues: 'To do, @none' },
+    { name: 'All hidden', layout: 'table', group: 'State', groupHidden: 'To do, Doing, Dropped, @none' },
+    { name: 'Cards', group: 'State' },
+  ])
+  await ctx.request.put(`/api/pages/${parent}/content`, { headers, data: { content: { type: 'doc', content: [{ type: 'macro', attrs: { name: 'detailssummary', params: { parent: '@self', views } } }] } } })
+
+  const page = await ctx.newPage()
+  await page.goto(`/pages/${parent}`)
+  const report = page.locator('[data-macro="detailssummary"]')
+  const groups = report.locator('.macro-table tbody')
+  const group = (name: string) => groups.filter({ has: page.getByRole('button', { name, exact: true }) })
+  // in the view's order and colours, an empty group too, pages without a value last
+  await expect(groups.getByRole('button')).toHaveText(['To do', 'Doing', 'Done', 'No value'])
+  await expect(group('To do').locator('.table-group .board-tag')).toHaveAttribute('data-color', 'red')
+  await expect(groups.locator('.board-count')).toHaveText(['1', '2', '0', '1'])
+  await expect(group('Doing').locator('.table-row td:first-child')).toHaveText(['Fix the login', 'Write the notes'])
+  await expect(report.getByRole('columnheader')).toHaveText(['Title', 'Team', 'Order'])
+
+  // a folded group stays folded for this reader
+  await expect(page.locator('.ProseMirror[contenteditable="true"]')).toBeVisible({ timeout: 20_000 })
+  await page.getByRole('button', { name: 'Doing', exact: true }).click()
+  await expect(group('Doing').locator('.table-row')).toHaveCount(0)
+  await expect(group('Doing').locator('.board-count')).toHaveText('2')
+  await page.reload()
+  await expect(page.getByRole('button', { name: 'Doing', exact: true })).toHaveAttribute('aria-expanded', 'false', { timeout: 20_000 })
+  await page.getByRole('button', { name: 'Doing', exact: true }).click()
+  await expect(group('Doing').locator('.table-row')).toHaveCount(2)
+
+  // a page with several labels is in the group of each, and linked pages show their title
+  await expect(page.locator('.ProseMirror[contenteditable="true"]')).toBeVisible({ timeout: 20_000 })
+  await report.getByRole('button', { name: 'View settings' }).click()
+  const settings = report.getByRole('group', { name: 'View settings' })
+  await settings.getByRole('button', { name: 'Group' }).click()
+  await settings.getByLabel('Group by').selectOption('Team')
+  await expect(group('Ann').locator('.table-row td:first-child')).toHaveText(['Fix the login', 'Write the notes'])
+  await expect(group('Ben').locator('.table-row td:first-child')).toHaveText(['Fix the login', 'Plan the launch'])
+  await settings.getByLabel('Group by').selectOption('Project')
+  await expect(group('Mobile app').locator('.table-row')).toHaveCount(3)
+  await settings.getByLabel('Group by').selectOption('State')
+  await settings.getByLabel('Add a group').fill('Waiting')
+  await settings.getByLabel('Add a group').press('Enter')
+  await expect(group('Waiting').locator('.board-count')).toHaveText('0')
+  await expect(groups.getByRole('button')).toHaveText(['Doing', 'Dropped', 'To do', 'Waiting', 'No value'])
+  await settings.getByLabel('Hide empty groups').check()
+  await expect(group('Waiting')).toHaveCount(0)
+
+  // as a board the groups are its columns, and back
+  await settings.getByRole('button', { name: 'Back' }).click()
+  await expect(settings.getByRole('button', { name: 'Table' })).toHaveAttribute('aria-pressed', 'true')
+  await settings.getByRole('button', { name: 'Board' }).click()
+  await expect(report.getByRole('region', { name: 'Doing' }).locator('.props-board-card')).toHaveCount(2)
+  await settings.getByRole('button', { name: 'Table' }).click()
+  await expect(group('Doing').locator('.table-row')).toHaveCount(2)
+  await settings.getByRole('button', { name: 'Group' }).click()
+  await settings.getByLabel('Group by').selectOption('')
+  await expect(report.locator('.table-group')).toHaveCount(0)
+  await expect(report.locator('tbody tr')).toHaveCount(5)
+
+  // a group without a layout is a board, as before
+  await page.keyboard.press('Escape')
+  await report.getByRole('tab', { name: 'Cards' }).click()
+  await expect(report.getByRole('region', { name: 'Dropped' })).toContainText('Old idea')
+
+  // values that are not in the saved order come before the pages without one
+  await report.getByRole('tab', { name: 'Later values' }).click()
+  await expect(groups.getByRole('button')).toHaveText(['To do', 'Doing', 'Dropped', 'No value'])
+  await report.getByRole('tab', { name: 'All hidden' }).click()
+  await expect(report).toContainText('No pages with matching properties.')
+  await expect(report.locator('table')).toHaveCount(0)
+
+  // the groups folded in a view are its own, also when it is deleted and the next one takes its place
+  await report.getByRole('tab', { name: 'By state' }).click()
+  await report.getByRole('button', { name: 'View settings' }).click()
+  await settings.getByRole('button', { name: 'Group' }).click()
+  await settings.getByLabel('Group by').selectOption('State')
+  await settings.getByRole('button', { name: 'Back' }).click()
+  await group('Doing').getByRole('button').click()
+  await expect(group('Doing').locator('.table-row')).toHaveCount(0)
+  if (!(await settings.isVisible())) await report.getByRole('button', { name: 'View settings' }).click()
+  await settings.getByRole('button', { name: 'Delete view' }).click()
+  await expect(report.getByRole('tab', { name: 'By state' })).toHaveCount(0)
+  await expect(groups.getByRole('button')).toHaveText(['To do', 'Doing', 'Dropped', 'No value'])
+  await expect(group('Doing').locator('.table-row')).toHaveCount(2)
+  await ctx.close()
+})
+
 test('a column added to a board while its pages load keeps the other columns', async ({ browser }) => {
   const ctx = await browser.newContext({ storageState: ownerState })
   const headers = { 'x-wikicraft': '1' }

@@ -1034,6 +1034,14 @@ button.page-prop-key-btn:hover, button.page-prop-key-btn:focus-visible { backgro
 .board-tag { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 1px 7px; border-radius: 4px; font-size: 12.5px; line-height: 1.55; background: color-mix(in srgb, var(--lc) 24%, var(--bg)); color: color-mix(in srgb, var(--lc) 35%, var(--text)); }
 .props-board-col header .board-tag { border-radius: 999px; padding: 2px 10px 2px 8px; font-size: 13.5px; font-weight: 500; }
 .macro-table .board-tag { margin: 1px 5px 1px 0; overflow-wrap: anywhere; }
+.macro-table .table-group th { background: color-mix(in srgb, var(--lc) 8%, var(--bg)); font-weight: 500; }
+/* in view while a wide table scrolls sideways */
+.macro-table-wrap.wide > .macro-table { overflow: visible; }
+.table-group th > div { position: sticky; inset-inline-start: 10px; display: inline-flex; align-items: center; gap: 4px; }
+.table-group button { display: inline-flex; align-items: center; gap: 4px; padding: 0; border: 0; background: none; font: inherit; cursor: pointer; }
+.table-group button svg { flex: none; color: var(--text-soft); }
+.table-group button[aria-expanded="true"] svg { transform: rotate(90deg); }
+.table-group .board-tag { font-size: 13.5px; }
 .board-tag i { width: 8px; height: 8px; border-radius: 50%; background: var(--lc); flex: none; }
 .props-board-card { position: relative; display: flex; flex-direction: column; gap: 7px; background: var(--bg); border-radius: 10px; box-shadow: 0 0 0 1px color-mix(in srgb, var(--text) 8%, transparent), 0 2px 4px rgb(0 0 0 / 0.05); padding: 10px 12px 11px; margin-bottom: 8px; overflow-wrap: anywhere; }
 .props-board-card:hover { background: color-mix(in srgb, var(--text) 2.5%, var(--bg)); }
