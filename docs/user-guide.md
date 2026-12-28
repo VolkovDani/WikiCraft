@@ -78,8 +78,9 @@ jump to where they are.
   buttons to *open*, *edit* or *remove* it; Ctrl/Cmd+click opens it directly. An address typed
   without `https://` (e.g. `example.com`) gets it added.
 - Paste Markdown, a table from a spreadsheet or an image: it becomes formatted content.
-- The handle left of a block moves the block; the link icon next to it copies a **link to that
-  block**. Opening such a link scrolls to the block and highlights it.
+- The handle left of a block moves the block when you drag it. A click on it opens a menu to
+  duplicate or delete the block, or to turn it into other text: a heading, a list, a quote, code.
+- The link icon next to the handle copies a **link to that block**. Opening such a link scrolls to the block and highlights it.
 - `Ctrl F` / `Ctrl H` find and replace within the page.
 - **Tab** at the start of a paragraph or heading indents it (or `Ctrl ]`); **Shift Tab** (or
   `Ctrl [`) takes it back. The selection menu's text style button has indent buttons too.

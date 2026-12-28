@@ -1154,6 +1154,102 @@ test('a link to a block opens the page at that block', async ({ browser }) => {
   await ctx.close()
 })
 
+test('the menu of a block turns it into something else, copies and deletes it', async ({ browser }) => {
+  const ctx = await browser.newContext({ storageState: ownerState })
+  const page = await ctx.newPage()
+  const markdown = 'First words\n\n- one\n- two\n- three\n\n> [!NOTE]\n> Inside a panel\n\n| a | b |\n|---|---|\n| c | d |\n\n- A\n  - B\n  - C\n  - D\n- E\n\n  more\n\n> [!NOTE]\n> - In a list\n\nArea $x^2$\n\nLast words'
+  const created = await ctx.request.post('/api/pages', { headers: { 'x-wikicraft': '1' }, data: { spaceKey: 'PRODUCT', title: 'Block menu', markdown } })
+  expect(created.status()).toBe(201)
+  await page.goto(`/pages/${(await created.json()).id}`)
+  const editor = page.locator('.ProseMirror[contenteditable="true"]')
+  await expect(editor).toBeVisible({ timeout: 20_000 })
+  const menu = page.getByRole('menu', { name: 'Block menu' })
+  const choose = async (text: string | RegExp, item: string) => {
+    await expect(async () => {
+      await page.mouse.move(0, 0)
+      await editor.getByText(text, { exact: true }).first().hover()
+      await page.getByRole('button', { name: 'Block menu' }).click({ timeout: 1_000 })
+      await expect(menu).toBeVisible({ timeout: 1_000 })
+    }).toPass({ timeout: 15_000 })
+    // the handle is beside the text, not over it
+    const [grip, block] = [await page.locator('.drag-handle').boundingBox(), await editor.getByText(text, { exact: true }).first().boundingBox()]
+    expect(grip!.x + grip!.width).toBeLessThanOrEqual(block!.x + 1)
+    await menu.getByRole('menuitem', { name: item }).click()
+    await expect(menu).toHaveCount(0)
+  }
+
+  await choose('First words', 'Heading 2')
+  await expect(editor.locator('h2')).toHaveText('First words')
+  await choose('First words', 'Task list')
+  await expect(editor.locator('h2')).toHaveCount(0)
+  await expect(editor.locator('ul[data-type="taskList"] li')).toContainText('First words')
+  // one item leaves its list, the others stay
+  await choose('two', 'Quote')
+  await expect(editor.locator('blockquote')).toHaveText('two')
+  await expect(editor.locator('ul:not([data-type]) li').filter({ hasText: /^(one|two|three)$/ })).toHaveText(['one', 'three'])
+  // text in a panel stays in it
+  await choose('Inside a panel', 'Heading 3')
+  await expect(editor.locator('.callout h3')).toHaveText('Inside a panel')
+
+  // of nested items too only the one: it leaves all its lists, the others stay what they are
+  const kinds = () => editor.evaluate((e) => [...e.querySelectorAll('li, h1, h2, h3, pre')].map((n) => {
+    const own = n.tagName === 'LI' ? n.querySelector('p')!.textContent : n.textContent
+    const list = n.parentElement!.closest('ul, ol')
+    return `${own} ${n.tagName === 'LI' ? (list!.getAttribute('data-type') ?? list!.tagName.toLowerCase()) : n.tagName.toLowerCase()}`
+  }).filter((k) => /^(A|B|C|D|E|more) /.test(k)))
+  await choose('C', 'Heading 3')
+  expect(await kinds()).toEqual(['A ul', 'B ul', 'C h3', 'D ul', 'E ul'])
+  await choose('B', 'Numbered list')
+  expect(await kinds()).toEqual(['A ul', 'B ol', 'C h3', 'D ul', 'E ul'])
+  // a second paragraph of an item
+  await page.waitForTimeout(600) // undo takes back what was done within half a second together
+  await choose('more', 'Task list')
+  expect(await kinds()).toEqual(['A ul', 'B ol', 'C h3', 'D ul', 'E ul', 'more taskList'])
+  await page.keyboard.press('ControlOrMeta+z')
+  await expect.poll(kinds).toEqual(['A ul', 'B ol', 'C h3', 'D ul', 'E ul'])
+  // the only text of a panel: the panel stays
+  await page.waitForTimeout(600)
+  await choose('Inside a panel', 'Delete')
+  await expect(editor.locator('.callout')).toHaveCount(2)
+  await expect(editor.locator('.callout').first()).not.toContainText('Inside a panel')
+  await page.keyboard.press('ControlOrMeta+z')
+  await expect(editor.locator('.callout').first()).toContainText('Inside a panel')
+
+  await page.waitForTimeout(600)
+  await choose('In a list', 'Delete')
+  await expect(editor.locator('.callout')).toHaveCount(2)
+  // at its top edge the handle is for the panel itself
+  await page.mouse.move(0, 0)
+  await editor.locator('.callout').first().hover({ position: { x: 60, y: 3 } })
+  await page.locator('.drag-grip').click()
+  await menu.getByRole('menuitem', { name: 'Delete' }).click()
+  await expect(editor.locator('.callout')).toHaveCount(1)
+  // what has no letters of its own is code too
+  await choose(/^Area/, 'Code block')
+  await expect(editor.locator('pre')).toContainText('Area x^2')
+
+  await choose('Last words', 'Duplicate')
+  await expect(editor.getByText('Last words', { exact: true })).toHaveCount(2)
+  const ids = await editor.locator('p', { hasText: 'Last words' }).evaluateAll((ps) => ps.map((p) => p.getAttribute('data-blockid')))
+  expect(new Set(ids).size).toBe(2)
+  await choose('Last words', 'Delete')
+  await expect(editor.getByText('Last words', { exact: true })).toHaveCount(1)
+  // the last item takes its list along
+  await choose('one', 'Delete')
+  await choose('three', 'Delete')
+  await expect(editor.locator('ul:not([data-type]) li').filter({ hasText: /^(one|two|three)$/ })).toHaveCount(0)
+  await expect(editor.locator('ul:not([data-type])').first()).toContainText('A')
+  // Escape closes it and changes nothing
+  const before = await editor.innerText()
+  await editor.getByText('Last words').hover()
+  await page.getByRole('button', { name: 'Block menu' }).click()
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('Escape')
+  await expect(menu).toHaveCount(0)
+  expect(await editor.innerText()).toBe(before)
+  await ctx.close()
+})
+
 test('a page can be read before its live connection is there', async ({ browser }) => {
   const ctx = await browser.newContext({ storageState: ownerState })
   const page = await ctx.newPage()

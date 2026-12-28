@@ -15,7 +15,7 @@ import { Placeholder, CharacterCount } from '@tiptap/extensions'
 import * as Y from 'yjs'
 import { WebsocketProvider } from 'y-websocket'
 import 'katex/dist/katex.min.css'
-import { Bold, Italic, Underline, Strikethrough, Code, Link as LinkIcon, Link2, Highlighter, MessageSquarePlus, Heading2, List, GripVertical, PanelTopOpen } from 'lucide-react'
+import { Bold, Italic, Underline, Strikethrough, Code, Link as LinkIcon, Link2, Highlighter, MessageSquarePlus, Heading2, List, PanelTopOpen } from 'lucide-react'
 import type { Node as PMNode } from '@tiptap/pm/model'
 import { api, initials, userColor, type Attachment, type Comment, type InlineComment, type Page, type PmNode, type User } from '../api'
 import { contentExtensions } from './extensions'
@@ -23,6 +23,7 @@ import { issueRef } from './nodes'
 import { EmoticonSuggest, PageLinkSuggest, SlashCommand, mentionSuggestion, slashItems } from './suggest'
 import { TableMenu } from './TableMenu'
 import { LinkMenu } from './LinkMenu'
+import { BlockMenu } from './BlockMenu'
 import LinkDialog, { canLink } from './LinkDialog'
 import { FindBar, FindReplace, findKey } from './FindReplace'
 import { HeadingIds } from './HeadingIds'
@@ -30,6 +31,10 @@ import { BLOCK_ID_ATTR, BlockIds, blockAt, blockHash, revealAnchor } from './Blo
 import { ChangeHighlights, setChangeHighlights } from './ChangeHighlights'
 import { anchorSelection, InlineComments, inlineCommentsKey } from './InlineComments'
 import { useToast } from '../ui'
+
+/** The handle is for the innermost block under the mouse, also near its left edge, which the mouse
+ *  crosses on its way to the handle. At its top edge it is for what the block is in: a panel, a quote. */
+const NESTED = { edgeDetection: { edges: ['top' as const], threshold: 8, strength: 100 } }
 
 /** Plain text that is probably Markdown: block syntax on some line, or inline emphasis/links. */
 export function looksLikeMarkdown(text: string): boolean {
@@ -534,28 +539,26 @@ function LiveEditor({ pageId, user, editable, onPresence, onSynced, onCommentCli
       {editor && isEditable && <TableMenu editor={editor} />}
       {editor && isEditable && <LinkMenu editor={editor} onOpen={openHref} onEdit={setLink} />}
       {editor && isEditable && linkDialog && <LinkDialog editor={editor} pageId={pageId} onUpload={async () => uploadFiles(pageId, (await pickFiles('')).slice(0, 1))} onClose={closeLinkDialog} />}
-      {/* drag blocks (and list items) to move them; click to select the block */}
+      {/* drag blocks (and list items) to move them; a click opens the block's menu */}
       {editor && isEditable && (
-        <DragHandle editor={editor} className="drag-handle" nested onNodeChange={({ node }) => setHandleNode(node)}>
-          {handleBlockId && (
-            <button
-              type="button"
-              className="block-link"
-              title={tr('Copy link to this block')}
-              aria-label={tr('Copy link to this block')}
-              draggable={false}
-              onMouseDown={(e) => e.stopPropagation()}
-              onClick={(e) => {
-                e.stopPropagation()
-                copyBlockLink(handleBlockId)
-              }}
-            >
-              <Link2 size={13} />
-            </button>
-          )}
-          <span className="drag-grip">
-            <GripVertical size={15} />
-          </span>
+        <DragHandle editor={editor} className="drag-handle" nested={NESTED} onNodeChange={({ node }) => setHandleNode(node)}>
+          {/* always there: the handle is placed by its width, and would cover the text if it grew */}
+          <button
+            type="button"
+            className="block-link"
+            style={{ visibility: handleBlockId ? undefined : 'hidden' }}
+            title={tr('Copy link to this block')}
+            aria-label={tr('Copy link to this block')}
+            draggable={false}
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation()
+              if (handleBlockId) copyBlockLink(handleBlockId)
+            }}
+          >
+            <Link2 size={13} />
+          </button>
+          <BlockMenu editor={editor} node={handleNode} onCopyLink={copyBlockLink} />
         </DragHandle>
       )}
       {editor && !isEditable && hoverBlock && (
