@@ -164,6 +164,11 @@ A **table** can be grouped too (*View settings → Group*): it then has a sectio
 number of its pages. Click a section's name to fold it; what you fold is remembered in your browser.
 Switching a view between table and board keeps its groups, their order and their colours.
 
+Click a **cell** of a table to change that property of the page, if you may edit the page: pick a value
+used before or enter one. `Enter` or a click elsewhere saves, `Esc` leaves it as it was. While you edit
+the page with the report, *New page* at the end of the table, or of a group, adds a page when the
+report shows the pages below this one.
+
 The **+** next to the name adds
 another view of the same pages, a table or a board, as a tab. Which tab is open is remembered for
 each reader; exports contain the first one as a table, in its groups and sort order.

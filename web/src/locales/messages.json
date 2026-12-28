@@ -399,6 +399,7 @@
  "Cell colour {name}",
  "Center",
  "Change",
+ "Change {property} of “{title}”",
  "Change cover",
  "Change e-mail settings",
  "Change icon",
