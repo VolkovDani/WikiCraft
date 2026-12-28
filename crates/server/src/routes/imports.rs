@@ -351,7 +351,7 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
     // Word documents are converted up front; their images become files next to them. With
     // `splitHeadings` (1–3) each heading of that level or above starts a page of its own.
     let split_level: i64 = fields.get("splitHeadings").and_then(|v| v.trim().parse().ok()).filter(|l| (1..=3).contains(l)).unwrap_or(0);
-    // A Word file that a Markdown page links to (a file attached in Notion) stays a file: it
+    // A Word file that a Markdown or HTML page links to (a file attached in Notion) stays a file: it
     // becomes that page's attachment instead of a page of its own.
     let linked_docx = linked_word_files(&files);
     let is_docx = |n: &str| n.to_lowercase().ends_with(".docx") && !linked_docx.contains(n);
@@ -602,7 +602,10 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
             }
         }
         // two pages of one title: Notion's property lines tell which row is whose
-        let text = |path: &str| files.iter().find(|(n, _)| n == path).map(|(_, data)| String::from_utf8_lossy(data)).unwrap_or_default();
+        let text = |path: &str| match files.iter().find(|(n, _)| n == path).map(|(_, data)| String::from_utf8_lossy(data)) {
+            Some(html) if is_html(path) => crate::notion_html::property_lines(&html).into(),
+            text => text.unwrap_or_default(),
+        };
         let mut page_of_row = pages_of_rows(&rows, &row_pages, text);
         // Notion's CSV files leave out some rows (such as new ones without a title), but their
         // pages have the property lines. In a folder without an id, the pages can also belong to
@@ -1091,7 +1094,7 @@ fn unused_name(name: &str, used: &mut std::collections::HashSet<String>) -> Stri
     candidate
 }
 
-/// The Word files of an import that its Markdown pages link to.
+/// The Word files of an import that its Markdown and HTML pages link to.
 fn linked_word_files(files: &[(String, Bytes)]) -> std::collections::HashSet<String> {
     let mut linked = std::collections::HashSet::new();
     if !files.iter().any(|(n, _)| n.to_lowercase().ends_with(".docx")) {
@@ -1100,11 +1103,17 @@ fn linked_word_files(files: &[(String, Bytes)]) -> std::collections::HashSet<Str
     let word: std::collections::HashSet<&str> = files.iter().map(|(n, _)| n.as_str()).filter(|n| n.to_lowercase().ends_with(".docx")).collect();
     for (name, data) in files {
         let lower = name.to_lowercase();
-        if !(lower.ends_with(".md") || lower.ends_with(".markdown")) {
+        let html = lower.ends_with(".html") || lower.ends_with(".htm");
+        if !(html || lower.ends_with(".md") || lower.ends_with(".markdown")) {
             continue;
         }
         let dir = name.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
         let text = String::from_utf8_lossy(data);
+        if html {
+            let links = crate::html_import::link_targets(&text);
+            linked.extend(links.iter().filter(|h| is_local_file(h)).map(|h| local_target(dir, h)).filter(|t| word.contains(t.as_str())));
+            continue;
+        }
         linked.extend(property_files(&text, dir, |f| word.contains(f)).iter().map(|h| local_target(dir, h)));
         markdown::markdown_to_pm(&text).doc.walk(&mut |n| {
             for m in n.marks.iter().filter(|m| m.kind == "link") {
@@ -1271,7 +1280,7 @@ fn notion_folders(files: &[(String, Bytes)], dirs: &std::collections::HashSet<St
     for (name, data) in files {
         let Some((stem, ext)) = name.rsplit_once('.') else { continue };
         let stem = match ext.to_lowercase().as_str() {
-            "md" | "markdown" => stem,
+            "md" | "markdown" | "html" | "htm" => stem,
             "csv" => stem.trim_end_matches("_all"),
             _ => continue,
         };
@@ -1313,6 +1322,10 @@ fn notion_folders(files: &[(String, Bytes)], dirs: &std::collections::HashSet<St
                     return parse_csv(&text).iter().skip(1).filter_map(|r| r.first()).filter(|t| children.contains(&t.trim().to_lowercase())).count();
                 }
                 let dir = name.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                if !(name.to_lowercase().ends_with(".md") || name.to_lowercase().ends_with(".markdown")) {
+                    let links = crate::html_import::link_targets(&text);
+                    return links.iter().filter(|h| is_local_file(h) && local_target(dir, h).starts_with(&prefix)).count();
+                }
                 let mut found = 0;
                 markdown::markdown_to_pm(&text).doc.walk(&mut |n| {
                     let hrefs = n.marks.iter().filter(|m| m.kind == "link").filter_map(|m| m.attr_str("href")).chain(n.attr_str("src"));

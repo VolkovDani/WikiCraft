@@ -1,0 +1,252 @@
+//! What is particular to the pages of Notion's HTML export: the blocks that plain HTML has no
+//! element for (callouts, toggles, to-do lists) and the files of a database row. The blocks are
+//! rewritten to the elements Confluence has for them, so that one converter handles both.
+
+use wikicraft_confluence::dom::{Dom, Element};
+
+use crate::html_import::{find, find_all, has_class, parse, text_of};
+
+/// The `<article>` of a page of Notion's export.
+pub fn article(root: &Element) -> Option<&Element> {
+    find(root, &|e| e.name.eq_ignore_ascii_case("article") && has_class(e, "page") && find(e, &|b| has_class(b, "page-body")).is_some())
+}
+
+/// The page's text: its description, its body and the files in its properties (the other
+/// properties come from the CSV file of the database).
+pub fn content(article: &Element) -> Element {
+    let mut children = Vec::new();
+    if let Some(d) = find(article, &|e| has_class(e, "page-description")).filter(|d| !text_of(d).is_empty()) {
+        children.push(Dom::Element(rewritten(d)));
+    }
+    if let Some(body) = find(article, &|e| has_class(e, "page-body")) {
+        children.extend(rewritten(body).children);
+    }
+    let mut files = Vec::new();
+    find_all(article, &|e| has_class(e, "property-row-file"), &mut files);
+    for row in files {
+        children.extend(links_in_lines(&rewritten(row)));
+    }
+    element("div", &[], children)
+}
+
+/// The properties of a database row as the lines Notion's Markdown export has for them:
+/// `# Title`, then `Key: value` with several values separated by commas.
+pub fn property_lines(src: &str) -> String {
+    let root = parse(src);
+    let Some(page) = article(&root) else { return String::new() };
+    let title = find(page, &|e| has_class(e, "page-title")).map(text_of).unwrap_or_default();
+    let mut rows = Vec::new();
+    find_all(page, &|e| has_class(e, "property-row"), &mut rows);
+    let mut out = format!("# {title}\n\n");
+    for row in rows.into_iter().map(rewritten) {
+        let (Some(key), Some(cell)) = (row.child("th"), row.child("td")) else { continue };
+        let mut values = Vec::new();
+        find_all(cell, &|e| has_class(e, "selected-value") || has_class(e, "user") || e.name == "a", &mut values);
+        let value = if values.is_empty() { text_of(cell) } else { values.into_iter().map(text_of).collect::<Vec<_>>().join(", ") };
+        if !value.is_empty() {
+            out.push_str(&format!("{}: {value}\n", text_of(key)));
+        }
+    }
+    out
+}
+
+/// The links and pictures in `el`, each in a paragraph of its own.
+fn links_in_lines(el: &Element) -> Vec<Dom> {
+    let mut found = Vec::new();
+    find_all(el, &|e| (e.name == "a" && !text_of(e).is_empty()) || (e.name == "img" && !is_icon(e)), &mut found);
+    found.into_iter().map(|e| Dom::Element(element("p", &[], vec![Dom::Element(e.clone())]))).collect()
+}
+
+fn element(name: &str, attrs: &[(&str, &str)], children: Vec<Dom>) -> Element {
+    Element { name: name.into(), attrs: attrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), children }
+}
+
+/// Pictures on Notion's servers in front of links, column names and callouts.
+fn is_icon(el: &Element) -> bool {
+    matches!(el.name.as_str(), "img" | "span") && has_class(el, "icon")
+}
+
+/// Uploads that were never made: `<a href="https://app.notion.comundefined"></a>`.
+fn is_empty_link(el: &Element) -> bool {
+    el.name == "a" && el.children.is_empty() && el.attr("href").is_some_and(|h| h.ends_with("undefined"))
+}
+
+/// A copy with Notion's blocks as the elements the converter knows.
+fn rewritten(el: &Element) -> Element {
+    let mut children: Vec<Dom> = Vec::new();
+    for c in &el.children {
+        let Dom::Element(c) = c else {
+            children.push(c.clone());
+            continue;
+        };
+        if is_icon(c) || is_empty_link(c) {
+            continue;
+        }
+        if c.name == "aside" && has_class(c, "callout") {
+            children.push(Dom::Element(callout(c)));
+        } else if c.name == "details" {
+            children.push(Dom::Element(toggle(c)));
+        } else if c.name == "ul" && has_class(c, "to-do-list") {
+            let tasks = c.children_named("li").map(|li| Dom::Element(task(li))).collect();
+            append_list(&mut children, element("ac:task-list", &[], tasks));
+        } else if c.name == "ul" && has_class(c, "bulleted-list") {
+            append_list(&mut children, rewritten(c));
+        } else {
+            children.push(Dom::Element(rewritten(c)));
+        }
+    }
+    Element { name: el.name.clone(), attrs: el.attrs.clone(), children }
+}
+
+/// Notion writes every item as a list of its own: they join the list right before them.
+fn append_list(before: &mut Vec<Dom>, list: Element) {
+    let blanks = before.iter().rev().take_while(|d| matches!(d, Dom::Text(t) if t.trim().is_empty())).count();
+    let at = before.len() - blanks;
+    if let Some(Dom::Element(previous)) = at.checked_sub(1).and_then(|i| before.get_mut(i))
+        && previous.name == list.name
+        && previous.attr("class") == list.attr("class")
+    {
+        previous.children.extend(list.children);
+    } else {
+        before.push(Dom::Element(list));
+    }
+}
+
+/// `ac:adf-node`: a panel or an expand of Confluence's editor.
+fn adf(kind: &str, attribute: (&str, &str), content: Vec<Dom>) -> Element {
+    let attribute = element("ac:adf-attribute", &[("key", attribute.0)], vec![Dom::Text(attribute.1.into())]);
+    element("ac:adf-node", &[("type", kind)], vec![Dom::Element(attribute), Dom::Element(element("ac:adf-content", &[], content))])
+}
+
+/// A callout: its colour becomes the panel's type. An emoji stays in front of the text, as in
+/// the Markdown import.
+fn callout(el: &Element) -> Element {
+    let class = el.attr("class").unwrap_or("");
+    let colour = el
+        .attr("data-notion-callout-background")
+        .or_else(|| class.split_ascii_whitespace().find_map(|c| c.strip_prefix("block-color-")))
+        .unwrap_or("")
+        .trim_end_matches("_background");
+    let kind = match colour {
+        "green" | "teal" => "success",
+        "yellow" | "orange" | "brown" => "warning",
+        "red" | "pink" => "error",
+        "purple" => "note",
+        _ => "info",
+    };
+    // the first of the two <div> holds the icon
+    let mut content = match el.elements().filter(|e| e.name == "div").nth(1) {
+        Some(body) => rewritten(body).children,
+        None => rewritten(el).children,
+    };
+    let emoji = el.attr("data-notion-callout-icon").filter(|i| !i.is_empty() && !i.contains(|c: char| c.is_alphanumeric() || c == '/'));
+    if let Some(emoji) = emoji {
+        let first = content.iter_mut().find(|d| !matches!(d, Dom::Text(t) if t.trim().is_empty()));
+        match first {
+            Some(Dom::Element(p)) if p.name == "p" => p.children.insert(0, Dom::Text(format!("{emoji} "))),
+            _ => content.insert(0, Dom::Element(element("p", &[], vec![Dom::Text(emoji.into())]))),
+        }
+    }
+    adf("panel", ("panel-type", kind), content)
+}
+
+/// A toggle, or a heading that folds.
+fn toggle(el: &Element) -> Element {
+    let title = el.child("summary").map(text_of).unwrap_or_default();
+    let mut content = rewritten(el);
+    content.children.retain(|c| !matches!(c, Dom::Element(e) if e.name == "summary"));
+    adf("expand", ("title", &title), content.children)
+}
+
+/// An item of a to-do list, with what is indented below it.
+fn task(li: &Element) -> Element {
+    let done = find(li, &|e| e.name == "input").is_some_and(|i| has_class(i, "checkbox-on") || i.attr("checked").is_some());
+    let mut body = rewritten(li);
+    body.children.retain(|c| !matches!(c, Dom::Element(e) if e.name == "input"));
+    let status = Dom::Text(if done { "complete" } else { "incomplete" }.into());
+    element("ac:task", &[], vec![Dom::Element(element("ac:task-status", &[], vec![status])), Dom::Element(element("ac:task-body", &[], body.children))])
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::html_import::{HtmlPage, convert};
+
+    fn page(body: &str) -> HtmlPage {
+        convert(&format!(
+            "<html><head><title>Sample</title></head><body><article id=\"0\" class=\"page sans\"><header><h1 class=\"page-title\">Sample</h1>\
+             <p class=\"page-description\" dir=\"auto\"></p><table class=\"properties\"><tbody><tr class=\"property-row property-row-select\"><th>State</th><td>Open</td></tr></tbody></table>\
+             </header><div class=\"page-body\">{body}</div></article><span class=\"sans\"></span></body></html>"
+        ))
+    }
+
+    fn callout(colour: &str, icon: &str) -> String {
+        format!(
+            "<aside class=\"block-color-{colour} callout\" data-notion-callout=\"\" data-notion-callout-icon=\"{icon}\" data-notion-callout-background=\"{colour}\">\
+             <div style=\"font-size:1.5em\"><span class=\"icon\"><img src=\"https://app.notion.com/icons/x.svg\"/></span></div><div style=\"width:100%\"><p>Read <strong>this</strong></p></div></aside>"
+        )
+    }
+
+    #[test]
+    fn callouts_keep_their_text_colour_and_emoji() {
+        for (colour, kind) in [
+            ("blue_background", "info"),
+            ("gray_background", "info"),
+            ("default", "info"),
+            ("teal_background", "success"),
+            ("yellow_background", "warning"),
+            ("red_background", "error"),
+            ("purple_background", "note"),
+        ] {
+            let p = page(&callout(colour, "💡"));
+            assert_eq!(p.doc.content.len(), 1, "{:?}", p.doc);
+            let c = &p.doc.content[0];
+            assert_eq!((c.kind.as_str(), c.attr_str("type")), ("callout", Some(kind)), "{colour}");
+            assert_eq!(wikicraft_doc_model::text::plain_text(c).trim(), "💡 Read this");
+        }
+        // an icon of Notion's own is a picture on its servers: it goes
+        let s = page(&callout("blue_background", "/icons/light-bulb_gray.svg")).doc.to_json().to_string();
+        assert!(s.contains("Read ") && !s.contains("icons") && !s.contains("\"image\""), "{s}");
+    }
+
+    #[test]
+    fn toggles_fold() {
+        let p =
+            page("<details open=\"\" class=\"toggle\"><summary>More <b>here</b></summary><div class=\"indented\"><p>Hidden</p></div></details><p>After</p>");
+        let kinds: Vec<&str> = p.doc.content.iter().map(|n| n.kind.as_str()).collect();
+        assert_eq!(kinds, ["details", "paragraph"]);
+        let d = &p.doc.content[0];
+        assert_eq!(wikicraft_doc_model::text::plain_text(&d.content[0]).trim(), "More here");
+        assert_eq!(wikicraft_doc_model::text::plain_text(&d.content[1]).trim(), "Hidden");
+    }
+
+    #[test]
+    fn to_do_items_make_one_list_with_their_state() {
+        let item = |text: &str, on: bool, below: &str| {
+            let (state, checked) = if on { ("on", " checked=\"\"") } else { ("off", "") };
+            format!(
+                "<ul class=\"to-do-list\" dir=\"auto\"><li><input type=\"checkbox\" class=\"checkbox checkbox-{state}\" disabled=\"\"{checked}/> \
+                 <span class=\"to-do-children-unchecked\">{text}</span><div class=\"indented\">{below}</div></li></ul>"
+            )
+        };
+        let p = page(&format!("{}{}<p>Between</p>{}", item("One", true, ""), item("Two", false, &item("Below", true, "")), item("Three", false, "")));
+        let kinds: Vec<&str> = p.doc.content.iter().map(|n| n.kind.as_str()).collect();
+        assert_eq!(kinds, ["taskList", "paragraph", "taskList"]);
+        let items = &p.doc.content[0].content;
+        assert_eq!(items.iter().map(|i| i.attr_bool("checked")).collect::<Vec<_>>(), [Some(true), Some(false)]);
+        let below = items[1].content.iter().find(|n| n.kind == "taskList").expect("the indented item");
+        assert_eq!(below.content[0].attr_bool("checked"), Some(true));
+        let p = page("<ul class=\"bulleted-list\"><li>a</li></ul><ul class=\"bulleted-list\"><li>b</li></ul>");
+        assert_eq!((p.doc.content.len(), p.doc.content[0].content.len()), (1, 2));
+    }
+
+    #[test]
+    fn leftovers_of_notion_are_no_content() {
+        let p = page(
+            "<p><a href=\"Row.html\"><img class=\"icon notion-static-icon\" src=\"https://app.notion.com/icons/clipping_lightgray.svg\"/>Row</a></p>\
+             <figure><div class=\"source\"><a href=\"https://app.notion.comundefined\"></a></div></figure>",
+        );
+        let s = p.doc.to_json().to_string();
+        assert!(s.contains("Row.html") && !s.contains("app.notion.com"), "{s}");
+        assert!(!s.contains("Open"), "properties are not text: {s}");
+    }
+}

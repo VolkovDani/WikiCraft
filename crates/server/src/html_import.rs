@@ -9,6 +9,8 @@ use wikicraft_confluence::dom::{self, Dom, Element};
 use wikicraft_confluence::storage::{self, Resolver, Stats};
 use wikicraft_doc_model::{Node, nodes};
 
+use crate::notion_html;
+
 pub struct HtmlPage {
     pub title: Option<String>,
     pub doc: Node,
@@ -77,18 +79,18 @@ fn strip_raw(src: &str) -> String {
     out
 }
 
-fn has_class(el: &Element, class: &str) -> bool {
+pub(crate) fn has_class(el: &Element, class: &str) -> bool {
     el.attr("class").is_some_and(|c| c.split_ascii_whitespace().any(|x| x == class))
 }
 
-fn find<'a>(el: &'a Element, pred: &dyn Fn(&Element) -> bool) -> Option<&'a Element> {
+pub(crate) fn find<'a>(el: &'a Element, pred: &dyn Fn(&Element) -> bool) -> Option<&'a Element> {
     if pred(el) {
         return Some(el);
     }
     el.elements().find_map(|c| find(c, pred))
 }
 
-fn find_all<'a>(el: &'a Element, pred: &dyn Fn(&Element) -> bool, out: &mut Vec<&'a Element>) {
+pub(crate) fn find_all<'a>(el: &'a Element, pred: &dyn Fn(&Element) -> bool, out: &mut Vec<&'a Element>) {
     if pred(el) {
         out.push(el);
     }
@@ -97,7 +99,7 @@ fn find_all<'a>(el: &'a Element, pred: &dyn Fn(&Element) -> bool, out: &mut Vec<
     }
 }
 
-fn text_of(el: &Element) -> String {
+pub(crate) fn text_of(el: &Element) -> String {
     el.text().split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -121,9 +123,21 @@ fn cleaned(el: &Element, drop_chrome: bool) -> Element {
     Element { name: el.name.clone(), attrs: el.attrs.clone(), children }
 }
 
+pub(crate) fn parse(src: &str) -> Element {
+    dom::parse(&strip_raw(src)).0
+}
+
+/// The targets of the links in an HTML file.
+pub fn link_targets(src: &str) -> Vec<String> {
+    let root = parse(src);
+    let mut links = Vec::new();
+    find_all(&root, &|e| e.name.eq_ignore_ascii_case("a"), &mut links);
+    links.into_iter().filter_map(|a| a.attr("href")).map(String::from).collect()
+}
+
 /// Converts one HTML file.
 pub fn convert(src: &str) -> HtmlPage {
-    let (root, _) = dom::parse(&strip_raw(src));
+    let root = parse(src);
     let lname = |e: &Element, n: &str| e.name.eq_ignore_ascii_case(n);
     let main_content = find(&root, &|e| e.attr("id") == Some("main-content"));
     let confluence = main_content.is_some();
@@ -131,7 +145,10 @@ pub fn convert(src: &str) -> HtmlPage {
         Some(e) => (e, false),
         None => (find(&root, &|e| lname(e, "body")).unwrap_or(&root), true),
     };
-    let content = cleaned(content_el, drop_chrome);
+    let content = match notion_html::article(&root) {
+        Some(article) => cleaned(&notion_html::content(article), false),
+        None => cleaned(content_el, drop_chrome),
+    };
     let mut doc = storage::convert_element(&content, &NoRefs, &mut Stats::default());
 
     // title: Confluence's "Space : Page" heading, the document title, the first H1
