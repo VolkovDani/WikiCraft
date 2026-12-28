@@ -4,7 +4,7 @@
 
 import { t as tr } from '../i18n'
 import { useEffect, useRef, useState } from 'react'
-import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate } from 'react-router-dom'
 import { ArrowLeft, ArrowUpDown, CalendarRange, CheckSquare, ChevronRight, CircleDot, Clock, Columns3, Download, ExternalLink, Eye, EyeOff, FilePlus2, FileText, GripVertical, List, ListFilter, ListTree, Milestone, MoreHorizontal, Paperclip, Plus, Puzzle, Search, SlidersHorizontal, Table2, Tag, Trash2, X } from 'lucide-react'
 import TemplatePicker from '../components/TemplatePicker'
@@ -425,12 +425,13 @@ function PropertiesReport({ id, params, page, onParams }: { id?: string; params:
   const q = useQuery({
     queryKey,
     queryFn: () =>
-      api.get<{ columns: string[]; rows: ReportRow[] }>(
+      api.get<{ columns: string[]; rows: ReportRow[]; otherFilter?: boolean }>(
         `/reports/properties?${qs({ labels: spec.labels.join(','), spaces: spec.spaces.join(','), where: where || undefined, parent, max, sort: 'title' })}`,
       ),
     enabled,
     // while another filter or view loads: settings changed meanwhile are saved with the known columns
-    placeholderData: keepPreviousData,
+    // (their rows are shown only if just the number of pages, last in the key, differs)
+    placeholderData: (last, query) => last && { ...last, otherFilter: JSON.stringify(query?.queryKey.slice(0, -1)) !== JSON.stringify(queryKey.slice(0, -1)) },
   })
   const headings = csv(view.headings)
   const columns = headings.length ? headings : (q.data?.columns ?? []).slice(0, 8)
@@ -519,6 +520,8 @@ function PropertiesReport({ id, params, page, onParams }: { id?: string; params:
       </div>
       {!enabled ? (
         <div className="faint small">{tr('No label, space or filter in this report.')}</div>
+      ) : q.data?.otherFilter ? (
+        <div className="spinner" />
       ) : rows.length === 0 && !(group && view.groupValues && q.data) ? (
         <Empty q={q} text={spec.labels.length ? tr('No pages with page properties and this label.') : tr('No pages with matching properties.')} />
       ) : group ? (
