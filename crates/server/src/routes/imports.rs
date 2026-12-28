@@ -509,6 +509,10 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
         }
         // files of a Notion database row become links below its text (and so attachments)
         if is_md(name) {
+            doc.content.retain(|n| !is_empty_notion_block(n));
+            if doc.content.is_empty() {
+                doc.content.push(Node::paragraph(vec![]));
+            }
             for href in property_files(&String::from_utf8_lossy(data), dir, |f| assets.contains_key(f)) {
                 doc.content.push(Node::paragraph(vec![file_link(dir, href)]));
             }
@@ -572,7 +576,7 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
         let Some(data) = assets.get(name.as_str()) else { continue };
         let (dir, file) = name.rsplit_once('/').unwrap_or(("", name.as_str()));
         let stem = file[..file.len() - 4].trim_end_matches("_all");
-        let rows = parse_csv(&String::from_utf8_lossy(data));
+        let mut rows = parse_csv(&String::from_utf8_lossy(data));
         if rows.is_empty() {
             continue;
         }
@@ -598,11 +602,48 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
             }
         }
         // two pages of one title: Notion's property lines tell which row is whose
-        let page_of_row =
-            pages_of_rows(&rows, &row_pages, |path| files.iter().find(|(n, _)| n == path).map(|(_, data)| String::from_utf8_lossy(data)).unwrap_or_default());
+        let text = |path: &str| files.iter().find(|(n, _)| n == path).map(|(_, data)| String::from_utf8_lossy(data)).unwrap_or_default();
+        let mut page_of_row = pages_of_rows(&rows, &row_pages, text);
+        // Notion's CSV files leave out some rows (such as new ones without a title), but their
+        // pages have the property lines. In a folder without an id, the pages can also belong to
+        // another page or database of that name
+        let is_other = |n: &str| {
+            let stem = n.rsplit_once('.').map(|(s, _)| s).unwrap_or(n);
+            let stem = stem.strip_suffix("_all").unwrap_or(stem);
+            (is_page(n) || n.to_lowercase().ends_with(".csv")) && stem != own_dir && without_id(stem) == rows_dir
+        };
+        if clean_name(stem) != stem && (rows_dir == own_dir || !files.iter().any(|(n, _)| is_other(n))) {
+            let known: std::collections::HashSet<Uuid> = page_of_row.iter().flatten().copied().collect();
+            let mut left: Vec<(&str, Uuid)> = row_pages.values().flatten().filter(|(pid, _)| !known.contains(pid)).map(|(pid, path)| (*path, *pid)).collect();
+            left.sort_unstable();
+            left.dedup();
+            for (path, pid) in left {
+                if let Some(row) = row_of_page(&text(path), &rows[0]) {
+                    rows.push(row);
+                    page_of_row.push(Some(pid));
+                }
+            }
+        }
+        // Notion writes the paths of files and pages in a CSV file from its folder or from the one
+        // above, and in the pages of the rows from theirs
+        let above = dir.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        let folders = [dir, above, rows_dir.as_str()];
+        // (a name without a folder is a file next to the CSV file)
+        let find_file = |href: &str| reference_from(dir, if href.contains('/') { &folders } else { &folders[..1] }, href, |f| assets.contains_key(f));
+        // relations: the titles of the pages, and those that are in the import
+        let relations: Vec<Option<usize>> =
+            (0..rows[0].len()).map(|c| relation_column(rows.iter().skip(1).filter_map(|r| r.get(c)).map(|v| v.trim())).filter(|_| c > 0)).collect();
+        let related = |c: usize, value: &str| -> Vec<(String, Option<Uuid>)> {
+            let page = |href: &str| {
+                let href = href.replace('#', "%23").replace('?', "%3F");
+                folders.iter().find_map(|folder| path_index.get(&local_target(folder, &href))).copied()
+            };
+            let pages = relations.get(c).copied().flatten().and_then(|_| related_pages(value)).unwrap_or_default();
+            pages.into_iter().map(|(title, href)| (title.to_string(), page(href))).collect()
+        };
         let cell = |kind: &str, text: &str, link: bool, row_page: Option<Uuid>| {
             // files of a "Files & media" column: links (and so attachments) instead of paths
-            let parts = file_parts(text, dir, |f| assets.contains_key(f));
+            let parts = file_parts(text, find_file);
             if parts.iter().any(|p| p.is_ok()) {
                 let paragraphs = parts.into_iter().map(|p| match p {
                     Ok(href) => Node::paragraph(vec![file_link(dir, href)]),
@@ -622,9 +663,12 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
             Node::new(kind).with_content(vec![Node::paragraph(if text.is_empty() { vec![] } else { vec![t] })])
         };
         let width = rows[0].len().clamp(1, 30);
-        // cells show the names of files, not their paths
-        let shown = |v: &String| shown_files(v, dir, |f| assets.contains_key(f)).unwrap_or_else(|| v.clone());
-        let shown_rows: Vec<Vec<String>> = rows.iter().take(1001).map(|r| r.iter().map(shown).collect()).collect();
+        // cells show the names of files and the titles of pages, not their paths
+        let shown = |(c, v): (usize, &String)| {
+            let titles: Vec<String> = related(c, v).into_iter().map(|(title, _)| title).collect();
+            if titles.is_empty() { shown_files(v, dir, find_file).unwrap_or_else(|| v.clone()) } else { titles.join(", ") }
+        };
+        let shown_rows: Vec<Vec<String>> = rows.iter().take(1001).map(|r| r.iter().enumerate().map(shown).collect()).collect();
         let widths = column_widths(&shown_rows, width);
         let table_rows: Vec<Node> = rows
             .iter()
@@ -633,8 +677,14 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
             .map(|(i, r)| {
                 let cells = (0..width).map(|c| {
                     let text = r.get(c).map(String::as_str).unwrap_or("").trim();
+                    let text = if c == 0 && text.is_empty() && page_of_row[i].is_some() { UNTITLED } else { text };
                     let link = i > 0 && c == 0 && (title_index.contains_key(&text.to_lowercase()) || page_of_row[i].is_some());
-                    let cell = cell(if i == 0 { nodes::TABLE_HEADER } else { nodes::TABLE_CELL }, text, link, page_of_row[i]);
+                    let pages = if i > 0 { related(c, text) } else { vec![] };
+                    let cell = if pages.is_empty() {
+                        cell(if i == 0 { nodes::TABLE_HEADER } else { nodes::TABLE_CELL }, text, link, page_of_row[i])
+                    } else {
+                        Node::new(nodes::TABLE_CELL).with_content(pages.iter().map(|(title, page)| Node::paragraph(vec![page_link(title, *page)])).collect())
+                    };
                     match &widths {
                         Some(w) => cell.attr("colwidth", json!([w[c]])),
                         None => cell,
@@ -688,7 +738,11 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
                     .take(50)
                     .map(|(c, h)| {
                         let v = r.get(c).map(|v| v.trim()).unwrap_or("");
-                        let files = shown_files(v, dir, |f| assets.contains_key(f));
+                        if let Some(most) = relations[c] {
+                            let (kind, value) = relation_value(&related(c, v), most > 1);
+                            return crate::routes::properties::PropertyIn { key: h.clone(), kind: kind.into(), value };
+                        }
+                        let files = shown_files(v, dir, find_file);
                         let value = match kinds[c] {
                             _ if v.is_empty() => Value::Null,
                             // files: their names (the page links to them)
@@ -706,13 +760,9 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
                     tracing::warn!("{name}: properties of a row skipped: {e}");
                     continue;
                 }
-                if let Some((_, _, doc)) = pending_docs.iter_mut().find(|(id, _, _)| id == pid)
-                    && doc
-                        .content
-                        .first()
-                        .is_some_and(|n| n.kind == nodes::PARAGRAPH && is_property_lines(&wikicraft_doc_model::text::plain_text(n), &headers[1..]))
-                {
-                    doc.content.remove(0);
+                if let Some((_, _, doc)) = pending_docs.iter_mut().find(|(id, _, _)| id == pid) {
+                    let row: Vec<(&str, &str)> = headers.iter().map(String::as_str).zip(r.iter().map(String::as_str)).skip(1).collect();
+                    doc.content.drain(..property_paragraphs(&doc.content, &row));
                     if doc.content.is_empty() {
                         doc.content.push(Node::paragraph(vec![]));
                     }
@@ -893,13 +943,85 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
     Ok(json!({ "pages": created, "attachments": attachments, "skippedFiles": skipped_files }))
 }
 
+/// A reference to a file (`Tasks/Paint/a%20b.txt`) as a reference from the folder `dir`, with the
+/// first of the `folders` from which it leads to a file of the import.
+fn reference_from(dir: &str, folders: &[&str], href: &str, exists: impl Fn(&str) -> bool) -> Option<String> {
+    let target = folders.iter().map(|folder| local_target(folder, href)).find(|t| exists(t))?;
+    let up = "../".repeat(dir.split('/').filter(|d| !d.is_empty()).count());
+    Some(format!("{up}{}", target.replace('%', "%25").replace('#', "%23").replace('?', "%3F")))
+}
+
+/// The pages in a relation of a Notion database, which Notion writes as `Apollo
+/// (Team/Projects/Apollo%20<id>.md), Borealis (…)`: their titles and references. `None`: another
+/// text. A page that isn't in the export has its address at Notion as the reference.
+fn related_pages(value: &str) -> Option<Vec<(&str, &str)>> {
+    let is_page = |href: &str| {
+        let path = href.split('?').next().unwrap_or(href);
+        let at_notion = ["https://www.notion.so/", "https://notion.so/", "https://app.notion.com/"].iter().any(|site| path.starts_with(site));
+        let name = if at_notion { Some(path) } else { path.strip_suffix(".md") };
+        name.and_then(|n| n.len().checked_sub(32).and_then(|at| n.get(at..))).is_some_and(|id| id.chars().all(|c| c.is_ascii_hexdigit()))
+    };
+    let value = value.trim();
+    let mut pages = Vec::new();
+    let mut from = 0;
+    for (at, _) in value.match_indices(')') {
+        let end = at + 1 == value.len();
+        if !end && !value[at + 1..].starts_with(", ") {
+            continue;
+        }
+        // titles may have brackets and commas; the reference has no spaces
+        let Some((title, href)) = value[from..at].rsplit_once(' ').and_then(|(title, href)| Some((title.trim(), href.strip_prefix('(')?))) else { continue };
+        if !title.is_empty() && is_page(href) {
+            pages.push((title, href));
+            from = (at + 3).min(value.len());
+        }
+    }
+    (!pages.is_empty() && from == value.len()).then_some(pages)
+}
+
+/// Whether a database column is a relation (all its values are pages, and some of them are in
+/// the export): the most pages in one row.
+fn relation_column<'a>(values: impl Iterator<Item = &'a str>) -> Option<usize> {
+    let mut most = None;
+    let mut exported = false;
+    for value in values.filter(|v| !v.is_empty()) {
+        let pages = related_pages(value)?;
+        exported |= pages.iter().any(|(_, href)| !href.starts_with("https://"));
+        most = most.max(Some(pages.len()));
+    }
+    most.filter(|_| exported)
+}
+
+/// The property for the pages of a relation. A property leads to one page at most: the titles
+/// where a row can have several (`list`), and for a page that isn't in the import.
+fn relation_value(pages: &[(String, Option<Uuid>)], list: bool) -> (&'static str, Value) {
+    match pages {
+        [] => (if list { "multiselect" } else { "page" }, Value::Null),
+        [(_, Some(page))] if !list => ("page", json!(page)),
+        [(title, None)] if !list => ("text", json!(title.chars().take(5000).collect::<String>())),
+        _ => {
+            // labels have no commas, and their text has a limit
+            let mut room: usize = 5000;
+            let labels = pages.iter().map(|(title, _)| title.replace(',', " ").trim().chars().take(200).collect::<String>());
+            let labels = labels.take_while(|l| {
+                let size = l.chars().count() + 2;
+                let fits = size <= room;
+                room = room.saturating_sub(size);
+                fits
+            });
+            ("multiselect", json!(labels.collect::<Vec<_>>()))
+        }
+    }
+}
+
 /// The files in the "Files & media" properties of a Notion database row. Notion writes them as
 /// plain paths, not links: `Files: ../DB/<id>/a.pdf, ../DB/<id>/b.pdf`. Returned as link targets.
 fn property_files(text: &str, dir: &str, exists: impl Fn(&str) -> bool) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    let find = |href: &str| exists(&local_target(dir, href)).then(|| href.to_string());
     for line in text.lines().filter(|l| !l.contains("](")) {
         let Some((_, value)) = line.split_once(": ") else { continue };
-        for href in listed_files(value, dir, &exists) {
+        for href in file_parts(value, find).into_iter().flatten() {
             if !out.contains(&href) {
                 out.push(href);
             }
@@ -908,19 +1030,15 @@ fn property_files(text: &str, dir: &str, exists: impl Fn(&str) -> bool) -> Vec<S
     out
 }
 
-/// The files of the import in a comma-separated property value, as link targets.
-fn listed_files(value: &str, dir: &str, exists: impl Fn(&str) -> bool) -> Vec<String> {
-    file_parts(value, dir, exists).into_iter().flatten().collect()
-}
-
 /// A comma-separated property value: files of the import as link targets (`Ok`), and what is
-/// between them, such as links to other sites, as it is (`Err`).
-fn file_parts(value: &str, dir: &str, exists: impl Fn(&str) -> bool) -> Vec<Result<String, String>> {
+/// between them, such as links to other sites, as it is (`Err`). `find` gives the link target of
+/// a reference to a file.
+fn file_parts(value: &str, find: impl Fn(&str) -> Option<String>) -> Vec<Result<String, String>> {
     let mut parts: Vec<Result<String, String>> = Vec::new();
     for part in value.split(", ").map(str::trim).filter(|p| !p.is_empty()) {
         let href = part.replace('#', "%23").replace('?', "%3F");
-        if is_local_file(&href) && exists(&local_target(dir, &href)) {
-            parts.push(Ok(href));
+        if let Some(target) = Some(&href).filter(|h| is_local_file(h)).and_then(|h| find(h)) {
+            parts.push(Ok(target));
         } else if let Some(Err(text)) = parts.last_mut() {
             text.push_str(", ");
             text.push_str(part);
@@ -932,8 +1050,8 @@ fn file_parts(value: &str, dir: &str, exists: impl Fn(&str) -> bool) -> Vec<Resu
 }
 
 /// A property value with the names of its files instead of their paths. `None` without files.
-fn shown_files(value: &str, dir: &str, exists: impl Fn(&str) -> bool) -> Option<String> {
-    let parts = file_parts(value, dir, exists);
+fn shown_files(value: &str, dir: &str, find: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let parts = file_parts(value, find);
     if !parts.iter().any(|p| p.is_ok()) {
         return None;
     }
@@ -951,6 +1069,13 @@ fn file_name(dir: &str, href: &str) -> String {
 fn file_link(dir: &str, href: String) -> Node {
     let mut link = Node::text(file_name(dir, &href));
     link.marks.push(wikicraft_doc_model::Mark::new("link").attr("href", href));
+    link
+}
+
+/// A link to a page of the import, or only its title.
+fn page_link(title: &str, page: Option<Uuid>) -> Node {
+    let mut link = Node::text(title);
+    link.marks.extend(page.map(|id| wikicraft_doc_model::Mark::new("link").attr("href", format!("/pages/{id}"))));
     link
 }
 
@@ -1352,6 +1477,43 @@ fn column_kind<'a>(values: impl Iterator<Item = &'a str>) -> &'static str {
     "text"
 }
 
+/// Whether a paragraph is what Notion writes for a file, image or bookmark block that nothing was
+/// added to: only a link to its own start page.
+fn is_empty_notion_block(n: &Node) -> bool {
+    let start = "https://app.notion.com";
+    let is_link = |t: &Node| t.text.as_deref() == Some(start) && t.marks.iter().any(|m| m.kind == "link" && m.attr_str("href") == Some(start));
+    n.kind == nodes::PARAGRAPH && matches!(n.content.as_slice(), [t] if is_link(t))
+}
+
+/// Notion's name for a page without a title, which has no name in the CSV file.
+const UNTITLED: &str = "Untitled";
+
+/// The lines below the title of a page, up to a blank one: a database row's `Key: value` lines.
+fn property_lines(text: &str) -> Vec<&str> {
+    let below = text.lines().skip_while(|l| !l.starts_with("# ")).skip(1);
+    below.skip_while(|l| l.trim().is_empty()).take_while(|l| !l.trim().is_empty()).collect()
+}
+
+/// The values that property lines give the columns.
+fn property_values(lines: &[&str], columns: &[String]) -> Vec<String> {
+    let value = |key: &str| lines.iter().find_map(|l| l.strip_prefix(key.trim())?.strip_prefix(':')).unwrap_or("").trim().to_string();
+    columns.iter().map(|key| value(key)).collect()
+}
+
+/// A page of a database as the row for its CSV file, when every line below the title is the
+/// property line of another column.
+fn row_of_page(text: &str, header: &[String]) -> Option<Vec<String>> {
+    let lines = property_lines(text);
+    let mut keys: Vec<&str> = header.iter().skip(1).map(|h| h.trim()).filter(|k| !k.is_empty()).collect();
+    for line in &lines {
+        // (`Due date: x` is no line of the column `Due`)
+        let at = keys.iter().position(|k| line.strip_prefix(k).and_then(|r| r.strip_prefix(':')).is_some_and(|v| v.is_empty() || v.starts_with(' ')))?;
+        keys.swap_remove(at);
+    }
+    let title = text.lines().find_map(|l| l.strip_prefix("# "))?.trim().to_string();
+    (!lines.is_empty()).then(|| [vec![title], property_values(&lines, &header[1..])].concat())
+}
+
 /// How many pairs of rows and pages with the same title `pages_of_rows` compares. Above it, those
 /// that don't have the same values take their pages in order.
 const MAX_ROW_PAIRS: usize = 500 * 500;
@@ -1363,7 +1525,7 @@ fn pages_of_rows<'a>(rows: &[Vec<String>], pages: &HashMap<String, Vec<(Uuid, &s
     let mut out = vec![None; rows.len()];
     let mut same_title: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, r) in rows.iter().enumerate().skip(1) {
-        let title = r.first().map(|t| t.trim().to_lowercase()).unwrap_or_default();
+        let title = r.first().map(|t| t.trim().to_lowercase()).filter(|t| !t.is_empty()).unwrap_or_else(|| UNTITLED.to_lowercase());
         match pages.get(&title).map(Vec::as_slice) {
             Some([(pid, _)]) => out[i] = Some(*pid),
             Some(_) => same_title.entry(title).or_default().push(i),
@@ -1373,21 +1535,7 @@ fn pages_of_rows<'a>(rows: &[Vec<String>], pages: &HashMap<String, Vec<(Uuid, &s
     for (title, mut same) in same_title {
         let pages = &pages[&title];
         // each page's values in the order of the columns
-        let values: Vec<Vec<String>> = pages
-            .iter()
-            .map(|(_, file)| {
-                let text = text(file);
-                let lines: Vec<&str> = text
-                    .lines()
-                    .skip_while(|l| !l.starts_with("# "))
-                    .skip(1)
-                    .skip_while(|l| l.trim().is_empty())
-                    .take_while(|l| !l.trim().is_empty())
-                    .collect();
-                let value = |key: &str| lines.iter().find_map(|l| l.strip_prefix(key.trim())?.strip_prefix(':')).unwrap_or("").trim().to_string();
-                rows[0].iter().skip(1).map(|key| value(key)).collect()
-            })
-            .collect();
+        let values: Vec<Vec<String>> = pages.iter().map(|(_, file)| property_values(&property_lines(&text(file)), &rows[0][1..])).collect();
         let row_values =
             |i: usize| -> Vec<&str> { (1..rows[0].len()).map(|c| rows[i].get(c).and_then(|v| v.trim().lines().next()).unwrap_or("").trim()).collect() };
         // rows and pages with the same values belong together; several of them in their order
@@ -1425,21 +1573,62 @@ fn pages_of_rows<'a>(rows: &[Vec<String>], pages: &HashMap<String, Vec<(Uuid, &s
     out
 }
 
-/// Whether a paragraph is only `Key: value` pairs for the given keys (Notion's property lines
-/// under a database row's title; soft line breaks became spaces).
-fn is_property_lines(text: &str, keys: &[String]) -> bool {
-    let keys: Vec<&String> = keys.iter().filter(|k| !k.is_empty()).collect();
+/// The keys of a paragraph that is only `Key: value` pairs for the given keys (Notion's property
+/// lines under a database row's title; soft line breaks became spaces). Empty for other text.
+fn property_line_keys<'a>(text: &str, keys: &[&'a str]) -> Vec<&'a str> {
     let mut rest = text.trim();
-    let mut found = 0;
+    let mut found = Vec::new();
     while !rest.is_empty() {
-        let Some(k) = keys.iter().filter(|k| rest.strip_prefix(k.as_str()).is_some_and(|r| r.starts_with(':'))).max_by_key(|k| k.len()) else { return false };
+        let Some(k) = keys.iter().filter(|k| !k.is_empty() && rest.strip_prefix(**k).is_some_and(|r| r.starts_with(':'))).max_by_key(|k| k.len()) else {
+            return vec![];
+        };
         rest = rest[k.len() + 1..].trim_start();
-        found += 1;
+        found.push(*k);
         // the value runs to the next " Key:"
-        let next = keys.iter().filter_map(|k| rest.find(&format!(" {k}:"))).min();
+        let next = keys.iter().filter(|k| !k.is_empty()).filter_map(|k| rest.find(&format!(" {k}:"))).min();
         rest = next.map(|i| &rest[i + 1..]).unwrap_or("");
     }
-    found > 0
+    found
+}
+
+/// How many blocks at the start of a database row's page are Notion's property lines. They are
+/// one paragraph, unless a value has a blank line in it or a line break at its end. `row` has the
+/// row's properties and their values.
+fn property_paragraphs(blocks: &[Node], row: &[(&str, &str)]) -> usize {
+    let one_line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = |i: usize| blocks.get(i).filter(|n| n.kind == nodes::PARAGRAPH).map(|n| one_line(&wikicraft_doc_model::text::plain_text(n)));
+    // the properties that can still follow: Notion leaves out those without a value
+    let mut left: Vec<&str> = row.iter().filter(|(_, v)| !v.trim().is_empty()).map(|(k, _)| *k).collect();
+    let keys: Vec<&str> = row.iter().map(|(k, _)| *k).collect();
+    let mut found = text(0).map(|t| property_line_keys(&t, &keys)).filter(|found| found.iter().any(|k| left.contains(k))).unwrap_or_default();
+    let mut n = 0;
+    while let Some(last) = found.last() {
+        n += 1;
+        left.retain(|k| !found.contains(k));
+        let value = row.iter().find(|(k, _)| k == last).map(|(_, v)| v.trim_start()).unwrap_or("");
+        let lines: Vec<&str> = value.split('\n').collect();
+        // the rest of the value, a paragraph each
+        let mut parts = lines.split(|l| l.trim().is_empty()).map(|p| one_line(&p.join(" "))).filter(|p| !p.is_empty()).skip(1).peekable();
+        let mut lines_follow = lines.len() > 1 && lines.last().is_some_and(|l| l.trim().is_empty());
+        let mut next = text(n);
+        while let (Some(part), Some(t)) = (parts.peek(), &next) {
+            let Some(rest) = t.strip_prefix(part.as_str()) else { return n };
+            parts.next();
+            if !rest.is_empty() {
+                // the property lines go on right below the value
+                next = rest.strip_prefix(' ').filter(|_| parts.peek().is_none()).map(String::from);
+                lines_follow = true;
+                break;
+            }
+            n += 1;
+            next = text(n);
+        }
+        if !lines_follow {
+            break;
+        }
+        found = next.map(|t| property_line_keys(&t, &left)).unwrap_or_default();
+    }
+    n
 }
 
 /// A Word section: its heading text, content and the sections below it.
@@ -1641,11 +1830,88 @@ mod tests {
         assert_eq!(column_kind(people.iter().map(String::as_str)), "multiselect", "a team has more names than a select has states");
         assert_eq!(column_kind(["December 1, 2026", "open", "December 1, 2026"].into_iter()), "text", "a date is no list");
         assert_eq!(notion_date("December 1, 2026 → December 5, 2026"), chrono::NaiveDate::from_ymd_opt(2026, 12, 1));
-        let keys = vec!["Status".to_string(), "Owner".to_string(), "Due date".to_string()];
-        assert!(is_property_lines("Status: Active Owner: Ann Lee Due date: December 1, 2026", &keys));
-        assert!(is_property_lines("Owner:", &keys));
-        assert!(!is_property_lines("Status: Active and then some prose. Details: more", &keys[1..]));
-        assert!(!is_property_lines("Details follow.", &keys));
+        let keys = ["Status", "Owner", "Due date"];
+        assert_eq!(property_line_keys("Status: Active Owner: Ann Lee Due date: December 1, 2026", &keys), keys);
+        assert_eq!(property_line_keys("Owner:", &keys), ["Owner"]);
+        assert!(property_line_keys("Status: Active and then some prose. Details: more", &keys[1..]).is_empty());
+        assert!(property_line_keys("Details follow.", &keys).is_empty());
+    }
+
+    #[test]
+    fn notion_relations() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let one = format!("Plan (a, b), c (Team/Plan%20(a,%20b),%20c%20{id}.md)");
+        let path = format!("Team/Plan%20(a,%20b),%20c%20{id}.md");
+        assert_eq!(related_pages(&one), Some(vec![("Plan (a, b), c", path.as_str())]));
+        let away = format!("https://www.notion.so/{id}?pvs=21");
+        let two = format!("{one}, Other ({away})");
+        assert_eq!(related_pages(&two), Some(vec![("Plan (a, b), c", path.as_str()), ("Other", away.as_str())]));
+        for text in ["", "Plan", "Plan (a, b)", "Plan (plan.md)", "Site (https://a.example/x)", &format!("See {one} first"), &format!("{one}, and more")] {
+            assert_eq!(related_pages(text), None, "{text}");
+        }
+        assert_eq!(relation_column(["", &one, &two].into_iter()), Some(2));
+        assert_eq!(relation_column([one.as_str(), "Plan"].into_iter()), None);
+        assert_eq!(relation_column([format!("Other ({away})").as_str()].into_iter()), None, "a link in a text");
+        assert_eq!(relation_column([""].into_iter()), None);
+
+        let page = Uuid::now_v7();
+        let titles = |n: usize| vec![(format!("A, {}", "b".repeat(300)), None); n];
+        assert_eq!(relation_value(&[("Plan".into(), Some(page))], false), ("page", json!(page)));
+        assert_eq!(relation_value(&[("Plan".into(), None)], false), ("text", json!("Plan")));
+        let (kind, labels) = relation_value(&titles(100), true);
+        let (_, text) = crate::routes::properties::label_list(&labels).unwrap();
+        assert!(kind == "multiselect" && labels.as_array().unwrap().len() == 24 && text.len() <= 5000, "{labels}");
+    }
+
+    #[test]
+    fn references_from_other_folders() {
+        let find = |dir: &str, folders: &[&str], href: &str| {
+            let target = reference_from(dir, folders, href, |f| ["a.txt", "Team/Tasks/100% #1.txt"].contains(&f))?;
+            Some(local_target(dir, &target))
+        };
+        let file = Some("Team/Tasks/100% #1.txt".to_string());
+        assert_eq!(find("Team", &["Team"], "Tasks/100%25%20%231.txt"), file);
+        assert_eq!(find("Team", &["Team", ""], "Team/Tasks/100%25%20%231.txt"), file);
+        assert_eq!(find("Team/More", &["Team/More", "Team/Tasks"], "100%25%20%231.txt"), file);
+        assert_eq!(find("", &[""], "Team/../a.txt").as_deref(), Some("a.txt"));
+        assert_eq!(find("Team", &["Team"], "a.txt"), None);
+    }
+
+    #[test]
+    fn rows_that_the_csv_file_leaves_out() {
+        let header = ["Name", "Status", "Due", "Due date"].map(String::from);
+        let row = |text: &str| row_of_page(text, &header);
+        let cells = |c: [&str; 4]| Some(c.map(String::from).to_vec());
+        assert_eq!(row("# Untitled\n\nStatus: Open\nDue date: May 1, 2026\n\nText."), cells(["Untitled", "Open", "", "May 1, 2026"]));
+        assert_eq!(row("# Notes\n\nStatus: Open\nand some text"), None);
+        assert_eq!(row("# Notes\n\nStatus: Open\nStatus: Closed"), None);
+        assert_eq!(row("# Notes\n\nText.\n\nStatus: Open"), None);
+        assert_eq!(row("# Notes\n"), None);
+    }
+
+    #[test]
+    fn empty_notion_blocks() {
+        let empty = |text: &str| markdown::markdown_to_pm(text).doc.content.iter().map(is_empty_notion_block).collect::<Vec<_>>();
+        let link = "[https://app.notion.com](https://app.notion.com)";
+        assert_eq!(empty(&format!("{link}\n\n{link} is our start page.\n\n[Notion](https://app.notion.com)\n\n- {link}")), [true, false, false, false]);
+    }
+
+    #[test]
+    fn property_lines_of_a_row() {
+        let count = |text: &str, row: &[(&str, &str)]| property_paragraphs(&markdown::markdown_to_pm(text).doc.content, row);
+        let row = [("Notes", "One.\n\nTwo\nlines.\n"), ("Status", "Open"), ("Owner", "")];
+        assert_eq!(count("Notes: One.\n\nTwo\nlines.\n\nStatus: Open\n\nText.", &row), 3);
+        assert_eq!(count("Status: Open\nNotes: One.\n\nTwo\nlines.\n\nStatus: all good.", &row), 2, "each property is there once");
+        assert_eq!(count("Notes: One.\n\nTwo\nlines.\n\nOwner: nobody.", &row), 2, "Notion leaves out empty properties");
+        assert_eq!(count("Notes: One.\n\nSomething else.\n\nStatus: Open", &row), 1);
+        assert_eq!(count("Text.\n\nStatus: Open", &row), 0);
+        assert_eq!(count("Status: Open\n\nNotes: my own.", &row), 1);
+        assert_eq!(count("Owner: nobody.", &row), 0);
+        let row = [("Notes", "One.\n\nTwo."), ("Status", "Open")];
+        assert_eq!(count("Notes: One.\n\nTwo.\nStatus: Open\n\nText.", &row), 2);
+        assert_eq!(count("Status: Open\nNotes: One.\n\nTwo.\n\nText.", &row), 2);
+        assert_eq!(count("Status: Open\nNotes: One.\n\nTwo. And more.", &row), 1);
+        assert_eq!(count("Status: Open\nNotes: One.", &row), 1);
     }
 
     #[test]
