@@ -164,7 +164,8 @@ each reader; exports contain the first one as a table, in its sort order.
 Confluence-style properties tables (a two-column table with the names in
 header cells) count as properties too. Markdown files with front matter (`status: draft`,
 `due: 2026-12-01`) get their keys as properties when imported, and so do the pages of a Notion
-database (from its columns).
+database (from its columns). A relation to one page becomes a link to that page; where rows have
+several, the property is a list of their titles, and the database's table links to the pages.
 
 ## Templates
 

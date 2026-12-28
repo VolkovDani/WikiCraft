@@ -198,6 +198,171 @@ async fn rows_with_the_same_title_lead_to_their_own_pages() {
     }
 }
 
+/// Relations of a Notion database: Notion writes the pages as `Title (path)`, from the folder
+/// above the database's.
+#[tokio::test(flavor = "multi_thread")]
+async fn notion_relations_lead_to_their_pages() {
+    let app = common::spawn().await;
+    let owner = app.setup().await;
+    app.post(&owner, "/spaces", json!({"key": "RELATED", "name": "Relations"})).await;
+    let id = |c: &str| c.repeat(32);
+    let project = |name: &str, c: &str| format!("{name} (Team/Projects/{}%20{}.md)", name.replace(' ', "%20"), id(c));
+    let (moon, mars) = (project("Moon base", "3"), project("Mars (old, small)", "4"));
+    let tasks = format!(
+        "Name,Project,Projects,Report\n\
+         Paint,{moon},\"{moon}, {mars}\",\"Team/Tasks/Paint/colour%20list.txt, Team/Tasks/Paint/b.txt\"\n\
+         Clean,\"{mars}\",\"{mars}\",\n\
+         Lift,{},,\n",
+        project("Not exported", "9")
+    );
+    let export = zip(&[
+        (&format!("Team {}.md", id("1")), b"# Team\n\nHello.\n"),
+        (&format!("Team/Projects {}_all.csv", id("2")), b"Name,Status\nMoon base,Active\n\"Mars (old, small)\",Done\n"),
+        (&format!("Team/Projects/Moon base {}.md", id("3")), b"# Moon base\n\nStatus: Active\n"),
+        (&format!("Team/Projects/Mars (old, small) {}.md", id("4")), b"# Mars (old, small)\n\nStatus: Done\n"),
+        (&format!("Team/Tasks {}_all.csv", id("5")), tasks.as_bytes()),
+        (
+            &format!("Team/Tasks/Paint {}.md", id("6")),
+            format!("# Paint\n\nProject: Moon base (../Projects/Moon%20base%20{}.md)\nReport: Paint/colour%20list.txt, Paint/b.txt\n\nTwo coats.\n", id("3"))
+                .as_bytes(),
+        ),
+        (&format!("Team/Tasks/Clean {}.md", id("7")), b"# Clean\n"),
+        (&format!("Team/Tasks/Lift {}.md", id("8")), b"# Lift\n"),
+        ("Team/Tasks/Paint/colour list.txt", b"red"),
+        ("Team/Tasks/Paint/b.txt", b"blue"),
+    ]);
+    let form = reqwest::multipart::Form::new().text("spaceKey", "RELATED").part("file", reqwest::multipart::Part::bytes(export).file_name("export.zip"));
+    let r = owner.post(app.url("/imports/markdown")).multipart(form).send().await.unwrap();
+    assert_eq!(r.status(), 201, "{}", r.text().await.unwrap());
+
+    let (_, tree) = app.get(&owner, "/spaces/RELATED/tree").await;
+    let id = |title: &str| {
+        let hits: Vec<&Value> = tree["nodes"].as_array().unwrap().iter().filter(|n| n["title"] == title).collect();
+        assert_eq!(hits.len(), 1, "{title}: {tree}");
+        hits[0]["id"].as_str().unwrap().to_string()
+    };
+    let props = async |title: &str| -> Vec<(String, String, Value)> {
+        let (_, page) = app.get(&owner, &format!("/pages/{}", id(title))).await;
+        let props = page["properties"].as_array().unwrap().iter();
+        props.map(|p| (p["key"].as_str().unwrap().into(), p["type"].as_str().unwrap().into(), p["value"].clone())).collect()
+    };
+    let prop = |key: &str, kind: &str, value: Value| (key.to_string(), kind.to_string(), value);
+    // one page: a link to it; several: their titles (labels have no commas)
+    assert_eq!(
+        props("Paint").await,
+        [
+            prop("Project", "page", json!(id("Moon base"))),
+            prop("Projects", "multiselect", json!(["Moon base", "Mars (old small)"])),
+            prop("Report", "text", json!("colour list.txt, b.txt")),
+        ]
+    );
+    assert_eq!(
+        props("Clean").await,
+        [
+            prop("Project", "page", json!(id("Mars (old, small)"))),
+            prop("Projects", "multiselect", json!(["Mars (old small)"])),
+            prop("Report", "text", Value::Null),
+        ]
+    );
+    // a page that isn't in the export: its title
+    assert_eq!(props("Lift").await[0], prop("Project", "text", json!("Not exported")));
+
+    // the table links to the pages as well, and to the files
+    let (_, db) = app.get(&owner, &format!("/pages/{}", id("Tasks"))).await;
+    let rows = db["content"]["content"][0]["content"].as_array().unwrap();
+    let cell = |row: usize, column: usize| rows[row]["content"][column].to_string();
+    let (moon, mars) = (format!("/pages/{}", id("Moon base")), format!("/pages/{}", id("Mars (old, small)")));
+    assert!(cell(1, 1).contains(&moon), "{}", cell(1, 1));
+    assert!(cell(1, 2).contains(&moon) && cell(1, 2).contains(&mars), "{}", cell(1, 2));
+    assert!(cell(1, 3).contains("/api/attachments/") && cell(1, 3).contains("\"colour list.txt\""), "{}", cell(1, 3));
+    assert!(cell(3, 1).contains("\"Not exported\"") && !cell(3, 1).contains("\"link\""), "{}", cell(3, 1));
+    let table = db["content"].to_string();
+    assert!(!table.contains(".md") && !table.contains("%20"), "no paths: {table}");
+}
+
+/// A property value with a blank line in it, or a line break at its end, splits the property
+/// lines of a Notion database row into several paragraphs.
+#[tokio::test(flavor = "multi_thread")]
+async fn notion_property_lines_go_in_all_their_paragraphs() {
+    let app = common::spawn().await;
+    let owner = app.setup().await;
+    app.post(&owner, "/spaces", json!({"key": "LINES", "name": "Property lines"})).await;
+    let id = |c: &str| c.repeat(32);
+    let export = zip(&[
+        (
+            &format!("Tasks {}.csv", id("1")),
+            b"Name,Notes,Status,Owner\nPaint,\"Two coats.\n\",Open,Ann\nClean,\"First the floor.\n\nThen the rest.\",Open,Ann\nLift,Heavy.,Open,\n",
+        ),
+        (&format!("Tasks/Paint {}.md", id("2")), b"# Paint\n\nNotes: Two coats.\n\nStatus: Open\nOwner: Ann\n\nOwner: not a property.\n"),
+        (&format!("Tasks/Clean {}.md", id("3")), b"# Clean\n\nNotes: First the floor.\n\nThen the rest.\nStatus: Open\nOwner: Ann\n\nWith soap.\n"),
+        (&format!("Tasks/Lift {}.md", id("4")), b"# Lift\n\nNotes: Heavy.\nStatus: Open\n\nOwner: ask at the gate.\n"),
+    ]);
+    let form = reqwest::multipart::Form::new().text("spaceKey", "LINES").part("file", reqwest::multipart::Part::bytes(export).file_name("export.zip"));
+    let r = owner.post(app.url("/imports/markdown")).multipart(form).send().await.unwrap();
+    assert_eq!(r.status(), 201, "{}", r.text().await.unwrap());
+    let (_, tree) = app.get(&owner, "/spaces/LINES/tree").await;
+    for (title, text, notes) in [
+        ("Paint", "Owner: not a property.", "Two coats."),
+        ("Clean", "With soap.", "First the floor.\n\nThen the rest."),
+        ("Lift", "Owner: ask at the gate.", "Heavy."),
+    ] {
+        let node = tree["nodes"].as_array().unwrap().iter().find(|n| n["title"] == title).unwrap();
+        let (_, page) = app.get(&owner, &format!("/pages/{}", node["id"].as_str().unwrap())).await;
+        let blocks = page["content"]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1, "{title}: {blocks:?}");
+        assert_eq!(blocks[0]["content"][0]["text"], text, "{title}");
+        assert_eq!(page["properties"][0]["value"], notes, "{title}");
+    }
+}
+
+/// Rows without a title are "Untitled" pages, and Notion's CSV files leave out some rows: their
+/// pages are rows as well.
+#[tokio::test(flavor = "multi_thread")]
+async fn notion_rows_without_a_title_or_a_csv_line() {
+    let app = common::spawn().await;
+    let owner = app.setup().await;
+    app.post(&owner, "/spaces", json!({"key": "LEFTOUT", "name": "Left out"})).await;
+    let id = |c: &str| c.repeat(32);
+    let export = zip(&[
+        (&format!("Tasks {}_all.csv", id("1")), b"Name,Status,Owner\nPaint,Open,Ann\n,Done,\n"),
+        (&format!("Tasks/Paint {}.md", id("2")), b"# Paint\n\nStatus: Open\nOwner: Ann\n"),
+        (&format!("Tasks/Untitled {}.md", id("3")), b"# Untitled\n\nStatus: Done\n\nNo title yet.\n"),
+        (&format!("Tasks/Plan {}.md", id("4")), b"# Plan\n\nStatus: New\n\nNot in the CSV file.\n"),
+        (&format!("Tasks/Notes {}.md", id("5")), b"# Notes\n\nStatus: see below. Everything is fine.\nReally.\n"),
+        // a page and a database that share a folder: the page's own pages are no rows
+        (&format!("Ideas {}.csv", id("6")), b"Name,Status\nBoat,New\n"),
+        (&format!("Ideas {}.md", id("7")), b"# Ideas\n\nOur ideas.\n"),
+        (&format!("Ideas/Boat {}.md", id("8")), b"# Boat\n\nStatus: New\n"),
+        (&format!("Ideas/Report {}.md", id("9")), b"# Report\n\nStatus: all is well.\n"),
+    ]);
+    let form = reqwest::multipart::Form::new().text("spaceKey", "LEFTOUT").part("file", reqwest::multipart::Part::bytes(export).file_name("export.zip"));
+    let r = owner.post(app.url("/imports/markdown")).multipart(form).send().await.unwrap();
+    assert_eq!(r.status(), 201, "{}", r.text().await.unwrap());
+    let (_, tree) = app.get(&owner, "/spaces/LEFTOUT/tree").await;
+    let page = async |title: &str| {
+        let node = tree["nodes"].as_array().unwrap().iter().find(|n| n["title"] == title).unwrap();
+        app.get(&owner, &format!("/pages/{}", node["id"].as_str().unwrap())).await.1
+    };
+    for (title, status, text) in [("Untitled", "Done", "No title yet."), ("Plan", "New", "Not in the CSV file.")] {
+        let page = page(title).await;
+        assert_eq!(page["properties"][0]["value"], status, "{title}: {page}");
+        let blocks = page["content"]["content"].as_array().unwrap();
+        assert!(blocks.len() == 1 && blocks[0]["content"][0]["text"] == text, "{title}: {blocks:?}");
+    }
+    let db = page("Tasks").await;
+    let rows = db["content"]["content"][0]["content"].as_array().unwrap();
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    for (row, title) in rows[1..].iter().zip(["Paint", "Untitled", "Plan"]) {
+        let cell = row["content"][0].to_string();
+        let id = page(title).await["id"].as_str().unwrap().to_string();
+        assert!(cell.contains(&format!("\"{title}\"")) && cell.contains(&format!("/pages/{id}")), "{title}: {cell}");
+    }
+    for (title, text) in [("Notes", "Everything is fine."), ("Report", "Status: all is well.")] {
+        let page = page(title).await;
+        assert!(page["content"].to_string().contains(text) && page["properties"].as_array().unwrap().is_empty(), "{title}: {page}");
+    }
+}
+
 /// Notion writes line breaks inside table cells as they are.
 #[tokio::test(flavor = "multi_thread")]
 async fn line_breaks_in_table_cells_keep_the_table() {
