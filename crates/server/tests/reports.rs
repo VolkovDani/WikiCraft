@@ -329,6 +329,72 @@ async fn typed_page_properties_panel_search_and_reports() {
         assert_eq!(order(&xml), expected);
     }
 
+    // a grouped view keeps its groups together and has the property they are made of as a column
+    let status = json!({"properties": [{"key": "Status", "type": "select", "value": "Done"}, {"key": "Effort", "type": "number", "value": 10}]});
+    app.put(&owner, &format!("/pages/{}/properties", below_home[0]), status).await;
+    for (params, expected) in [
+        (json!({"parent": "@self", "group": "status", "layout": "table", "headings": "Effort"}), vec!["Draco", "Cygnus", "Eridanus"]),
+        (json!({"parent": "@self", "group": "Status", "groupValues": "@none:gray, Open:red, Done"}), vec!["Eridanus", "Cygnus", "Draco"]),
+        (json!({"parent": "@self", "group": "Status", "groupHidden": "Open", "sortBy": "Effort"}), vec!["Draco", "Eridanus"]),
+        (json!({"parent": "@self", "group": "Status", "groupHidden": "@none, Open"}), vec!["Draco"]),
+    ] {
+        let (st, r) = app.put(&owner, &format!("/pages/{home}/content"), report(params)).await;
+        assert_eq!(st, 200, "{r}");
+        let docx = owner.get(app.url(&format!("/pages/{home}/export?format=docx"))).send().await.unwrap().bytes().await.unwrap();
+        let mut xml = String::new();
+        zip::ZipArchive::new(std::io::Cursor::new(docx.to_vec())).unwrap().by_name("word/document.xml").unwrap().read_to_string(&mut xml).unwrap();
+        assert_eq!(order(&xml), expected);
+        assert!(xml.contains(">Done<"), "{xml}");
+    }
+
+    // a page with several labels is there once, in the first of its groups that is shown; values
+    // that aren't in the saved order come before the pages without one, equal numbers written
+    // differently stay apart, and a text is a list only if it is one on all pages
+    let (_, groups) = app.post(&owner, "/pages", json!({"spaceKey": "PRJ", "title": "Groups"})).await;
+    let groups = groups["id"].as_str().unwrap();
+    let long = "A long sentence about a place, which no one who reads it would take for a list of several labels";
+    for (title, crew, sprint, place) in [
+        ("Lyra", vec!["Ann", "Ben"], "Sprint 1", "Rome, Oslo"),
+        ("Mensa", vec![], "Sprint 01", "Bern"),
+        ("Norma", vec!["Ben"], "Sprint 1", long),
+        ("Orion", vec!["Cara"], "Sprint 01", "Oslo"),
+    ] {
+        let (_, pg) = app.post(&owner, "/pages", json!({"spaceKey": "PRJ", "title": title, "parentId": groups})).await;
+        let properties = json!({"properties": [
+            {"key": "Crew", "type": "multiselect", "value": crew},
+            {"key": "Sprint", "type": "select", "value": sprint},
+            {"key": "Place", "type": "text", "value": place},
+        ]});
+        let (st, r) = app.put(&owner, &format!("/pages/{}/properties", pg["id"].as_str().unwrap()), properties).await;
+        assert_eq!(st, 200, "{r}");
+    }
+    for (group, values, hidden, expected) in [
+        ("Crew", "Ann, Cara, Ben", "", vec!["Lyra", "Orion", "Norma", "Mensa"]),
+        ("Crew", "Ann, Cara, Ben", "Ann", vec!["Orion", "Lyra", "Norma", "Mensa"]),
+        ("Crew", "Cara, @none", "", vec!["Orion", "Lyra", "Norma", "Mensa"]),
+        ("Crew", "@none, Cara", "", vec!["Mensa", "Orion", "Lyra", "Norma"]),
+        ("Sprint", "", "", vec!["Mensa", "Orion", "Lyra", "Norma"]),
+        ("Place", "Oslo", "", vec!["Orion", "Norma", "Mensa", "Lyra"]),
+    ] {
+        let params = json!({"parent": "@self", "group": group, "groupValues": values, "groupHidden": hidden, "headings": "Place, Sprint, Crew"});
+        let (st, r) = app.put(&owner, &format!("/pages/{groups}/content"), report(params)).await;
+        assert_eq!(st, 200, "{r}");
+        let docx = owner.get(app.url(&format!("/pages/{groups}/export?format=docx"))).send().await.unwrap().bytes().await.unwrap();
+        let mut xml = String::new();
+        zip::ZipArchive::new(std::io::Cursor::new(docx.to_vec())).unwrap().by_name("word/document.xml").unwrap().read_to_string(&mut xml).unwrap();
+        let found = |names: &[&'static str]| {
+            let mut found: Vec<(usize, &str)> =
+                names.iter().flat_map(|t| xml.match_indices(&format!(">{t}<")).map(|(at, _)| (at, *t)).collect::<Vec<_>>()).collect();
+            found.sort();
+            found.into_iter().map(|(_, t)| t).collect::<Vec<_>>()
+        };
+        assert_eq!(found(&["Lyra", "Mensa", "Norma", "Orion"]), expected, "{group}: {values}; without {hidden}");
+        let mut columns = vec!["Page", "Place", "Sprint", "Crew"];
+        columns.retain(|c| *c != group);
+        columns.insert(1, group);
+        assert_eq!(found(&["Page", "Place", "Sprint", "Crew"]), columns);
+    }
+
     // with a label, the Confluence-style report keeps working alongside typed properties
     app.put(&owner, &format!("/pages/{}/labels", ids["Borealis"]), json!({"labels": ["project"]})).await;
     let (_, r) = app.get(&member, "/reports/properties?labels=project").await;

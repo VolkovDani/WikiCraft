@@ -158,9 +158,15 @@ As a **board**, the report has a column for each value of a property, such as *S
 card to another column, or use its **…** menu, to give the page that value; this is only offered
 for pages you may edit. A property that holds several values (a multi-select, or text like `Ann,
 Ben`) puts the page in the column of each. Columns can be moved, hidden and coloured, and *New page* in a column adds a page
-with that value when the board shows the pages below this one. The **+** next to the name adds
+with that value when the board shows the pages below this one.
+
+A **table** can be grouped too (*View settings → Group*): it then has a section for each value, with the
+number of its pages. Click a section's name to fold it; what you fold is remembered in your browser.
+Switching a view between table and board keeps its groups, their order and their colours.
+
+The **+** next to the name adds
 another view of the same pages, a table or a board, as a tab. Which tab is open is remembered for
-each reader; exports contain the first one as a table, in its sort order.
+each reader; exports contain the first one as a table, in its groups and sort order.
 
 Confluence-style properties tables (a two-column table with the names in
 header cells) count as properties too. Markdown files with front matter (`status: draft`,

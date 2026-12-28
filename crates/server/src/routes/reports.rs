@@ -290,6 +290,59 @@ fn natural_key(s: &str) -> Vec<(String, u64)> {
     key
 }
 
+/// The labels in a text like `Ann, Ben`.
+fn labels_in(text: &str) -> Vec<&str> {
+    text.split(", ").map(str::trim).filter(|v| !v.is_empty()).collect()
+}
+
+/// Does a property hold lists of labels: a multi-select, or text like `Ann, Ben`? (as `isList`
+/// in the web app)
+fn is_list(rows: &[(String, Option<&str>)]) -> bool {
+    if rows.iter().any(|(_, kind)| *kind == Some("multiselect")) {
+        return true;
+    }
+    let plain = rows.iter().all(|(text, kind)| kind.is_none_or(|k| k == "text") && labels_in(text).iter().all(|v| v.chars().count() <= 60));
+    plain && rows.iter().any(|(text, _)| labels_in(text).len() > 1)
+}
+
+/// Rows in the groups of a view, as the page shows them: `first` (each may end in `:colour`),
+/// then the other values, and pages without one last, unless `first` has them elsewhere. A page
+/// is there once, in the first of its groups, and not at all when these are all hidden.
+fn group_rows(rows: Vec<PropertyRow>, by: &str, first: &[String], hidden: &[String]) -> Vec<PropertyRow> {
+    const COLORS: [&str; 9] = ["gray", "brown", "orange", "yellow", "green", "blue", "purple", "pink", "red"];
+    // `@none` stands for pages without a value
+    let name = |v: &str| Some(v.trim().to_lowercase()).filter(|v| v != "@none").unwrap_or_default();
+    let without_color = |v: &str| match v.rsplit_once(':') {
+        Some((v, c)) if COLORS.contains(&c.to_lowercase().as_str()) => name(v),
+        _ => name(v),
+    };
+    let mut first: Vec<String> = first.iter().map(|v| without_color(v)).collect();
+    if first.last().is_some_and(|v| v.is_empty()) {
+        first.pop();
+    }
+    let hidden: Vec<String> = hidden.iter().map(|v| name(v)).collect();
+    let values: Vec<(String, Option<&str>)> = rows
+        .iter()
+        .map(|(_, props, typed)| {
+            let text = props.iter().find(|(k, _)| k.eq_ignore_ascii_case(by)).map(|(_, v)| v.clone()).unwrap_or_default();
+            (text, typed.iter().find(|t| t.key.eq_ignore_ascii_case(by)).map(|t| t.kind.as_str()))
+        })
+        .collect();
+    let list = is_list(&values);
+    let places: Vec<_> = values
+        .iter()
+        .map(|(text, _)| {
+            let groups = if list && !text.is_empty() { labels_in(text) } else { vec![text.as_str()] };
+            let shown = groups.into_iter().map(name).filter(|v| !hidden.contains(v));
+            // the value itself keeps `Sprint 1` and `Sprint 01` apart
+            shown.map(|v| (first.iter().position(|f| *f == v).unwrap_or(first.len()), v.is_empty(), natural_key(&v), v)).min()
+        })
+        .collect();
+    let mut placed: Vec<_> = places.into_iter().zip(rows).filter_map(|(place, row)| Some((place?, row))).collect();
+    placed.sort_by(|(a, _), (b, _)| a.cmp(b));
+    placed.into_iter().map(|(_, row)| row).collect()
+}
+
 /// `GET /api/reports/properties?labels=&spaces=&where=&parent=&max=` (detailssummary / content-report-table)
 pub async fn properties_report(State(state): State<AppState>, MaybeUser(user): MaybeUser, Query(q): Query<ReportQuery>) -> ApiResult<Json<Value>> {
     let p = Principal::load(&state, user).await?;
@@ -662,7 +715,13 @@ pub async fn snapshot(
             }
             sort_rows(&mut table, get("sortBy").unwrap_or_default().trim(), get("reverseSort").as_deref() == Some("true"));
             let headings = list(&get("headings"));
-            let columns: Vec<String> = if headings.is_empty() { columns.into_iter().take(8).collect() } else { headings };
+            let mut columns: Vec<String> = if headings.is_empty() { columns.into_iter().take(8).collect() } else { headings };
+            // the page has the groups as columns of a board or sections of a table
+            if let Some(group) = get("group").map(|g| g.trim().to_string()).filter(|g| !g.is_empty()) {
+                table = group_rows(table, &group, &list(&get("groupValues")), &list(&get("groupHidden")));
+                columns.retain(|c| !c.eq_ignore_ascii_case(&group));
+                columns.insert(0, group);
+            }
             Snapshot {
                 title: if labels.is_empty() {
                     tr(lang, "Page properties", &[])
