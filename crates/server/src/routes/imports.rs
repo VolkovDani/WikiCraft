@@ -348,14 +348,46 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
     } else {
         files.push((filename.to_string(), Bytes::from(tokio::fs::read(path).await.map_err(|e| ApiError::Internal(e.into()))?)));
     }
-    // Word documents are converted up front; their images become files next to them. With
+    // HTML pages (plain sites, Notion and Confluence HTML exports) and Word documents are converted
+    // up front
+    let is_html = |n: &str| {
+        let l = n.to_lowercase();
+        l.ends_with(".html") || l.ends_with(".htm")
+    };
+    let html_files: Vec<(String, Bytes)> = files.iter().filter(|(n, _)| is_html(n)).cloned().collect();
+    let html: Vec<(String, crate::html_import::HtmlPage)> = if html_files.is_empty() {
+        vec![]
+    } else {
+        tokio::task::spawn_blocking(move || html_files.into_iter().map(|(n, d)| (n, crate::html_import::convert(&String::from_utf8_lossy(&d)))).collect())
+            .await
+            .map_err(|e| ApiError::Internal(e.into()))?
+    };
+    // The images of Word documents become files next to them. With
     // `splitHeadings` (1–3) each heading of that level or above starts a page of its own.
     let split_level: i64 = fields.get("splitHeadings").and_then(|v| v.trim().parse().ok()).filter(|l| (1..=3).contains(l)).unwrap_or(0);
     // A Word file that a Markdown or HTML page links to (a file attached in Notion) stays a file: it
     // becomes that page's attachment instead of a page of its own.
-    let linked_docx = linked_word_files(&files);
+    let linked_docx = linked_word_files(&files, &html);
     let is_docx = |n: &str| n.to_lowercase().ends_with(".docx") && !linked_docx.contains(n);
     let mut word: HashMap<String, (Option<String>, Node)> = HashMap::new();
+    // Confluence's export also names each page's parent (breadcrumbs) and its attachments
+    let mut html_meta: HashMap<String, (Option<String>, Vec<(String, String)>)> = HashMap::new();
+    let mut discussions: HashMap<String, Vec<Vec<crate::notion_html::Comment>>> = HashMap::new();
+    let mut covers: HashMap<String, String> = HashMap::new();
+    let mut databases: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (name, p) in html {
+        word.insert(name.clone(), (p.title, p.doc));
+        if p.database {
+            databases.insert(name.clone());
+        }
+        if let Some(c) = p.cover {
+            covers.insert(name.clone(), c);
+        }
+        if !p.discussions.is_empty() {
+            discussions.insert(name.clone(), p.discussions);
+        }
+        html_meta.insert(name, (p.parent_href, p.attachments));
+    }
     let docx_files: Vec<(String, Bytes)> = files.iter().filter(|(n, _)| is_docx(n)).cloned().collect();
     // images extracted from Word files count against one budget for the whole import
     const MAX_EXTRACTED: usize = 512 << 20;
@@ -392,33 +424,6 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
             continue;
         }
         word.insert(name, (converted.title, converted.doc));
-    }
-    // HTML pages too (plain sites, Notion and Confluence HTML exports); Confluence's export
-    // also names each page's parent (breadcrumbs) and its attachments
-    let is_html = |n: &str| {
-        let l = n.to_lowercase();
-        l.ends_with(".html") || l.ends_with(".htm")
-    };
-    let html_files: Vec<(String, Bytes)> = files.iter().filter(|(n, _)| is_html(n)).cloned().collect();
-    let mut html_meta: HashMap<String, (Option<String>, Vec<(String, String)>)> = HashMap::new();
-    let mut discussions: HashMap<String, Vec<Vec<crate::notion_html::Comment>>> = HashMap::new();
-    let mut covers: HashMap<String, String> = HashMap::new();
-    if !html_files.is_empty() {
-        let pages = tokio::task::spawn_blocking(move || {
-            html_files.into_iter().map(|(n, d)| (n, crate::html_import::convert(&String::from_utf8_lossy(&d)))).collect::<Vec<_>>()
-        })
-        .await
-        .map_err(|e| ApiError::Internal(e.into()))?;
-        for (name, p) in pages {
-            word.insert(name.clone(), (p.title, p.doc));
-            if let Some(c) = p.cover {
-                covers.insert(name.clone(), c);
-            }
-            if !p.discussions.is_empty() {
-                discussions.insert(name.clone(), p.discussions);
-            }
-            html_meta.insert(name, (p.parent_href, p.attachments));
-        }
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
     let is_md = |n: &str| n.to_lowercase().ends_with(".md") || n.to_lowercase().ends_with(".markdown");
@@ -707,7 +712,11 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
         let doc = Node::doc(vec![Node::new(nodes::TABLE).with_content(table_rows)]);
         let title = clean_name(stem);
         let folder_dir = if dirs.contains(&own_dir) { Some(&own_dir) } else { notion_dirs.get(&own_dir) };
-        let id = if let Some(fd) = folder_dir {
+        // Notion's HTML export has some databases as a page as well: with their description
+        let as_page = [".html", ".htm"].iter().map(|e| format!("{own_dir}{e}")).find(|n| databases.contains(n)).and_then(|n| path_index.get(&n)).copied();
+        let id = if let Some(page) = as_page {
+            page
+        } else if let Some(fd) = folder_dir {
             let folder =
                 ensure_folder(state, user, space.id, root_parent, &mut folder_pages, fd, &mut pos, &mut created).await?.ok_or(ApiError::bad("bad folder"))?;
             sqlx::query("UPDATE pages SET title = $2 WHERE id = $1").bind(folder).bind(&title).execute(&state.db).await?;
@@ -788,7 +797,14 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
         if lower.ends_with("_all.csv") {
             path_index.insert(format!("{}.csv", &name[..name.len() - 8]), id);
         }
-        pending_docs.push((id, dir.to_string(), doc));
+        match pending_docs.iter_mut().find(|(page, _, _)| as_page == Some(*page)) {
+            // its own table shows the same rows, without links to all of the pages
+            Some((_, _, page)) => {
+                page.content.retain(|n| n.kind != nodes::TABLE && !wikicraft_doc_model::text::plain_text(n).trim().is_empty());
+                page.content.extend(doc.content);
+            }
+            None => pending_docs.push((id, dir.to_string(), doc)),
+        }
     }
 
     // Confluence HTML export: all pages sit in one folder, the breadcrumbs give the hierarchy
@@ -1205,37 +1221,38 @@ fn unused_name(name: &str, used: &mut std::collections::HashSet<String>) -> Stri
     candidate
 }
 
-/// The Word files of an import that its Markdown and HTML pages link to.
-fn linked_word_files(files: &[(String, Bytes)]) -> std::collections::HashSet<String> {
+/// The Word files of an import that its Markdown and HTML pages link to. Only links that the
+/// import keeps count: a file in the menu of a site would otherwise get lost.
+fn linked_word_files(files: &[(String, Bytes)], html: &[(String, crate::html_import::HtmlPage)]) -> std::collections::HashSet<String> {
+    let word: std::collections::HashSet<&str> = files.iter().map(|(n, _)| n.as_str()).filter(|n| n.to_lowercase().ends_with(".docx")).collect();
     let mut linked = std::collections::HashSet::new();
-    if !files.iter().any(|(n, _)| n.to_lowercase().ends_with(".docx")) {
+    if word.is_empty() {
         return linked;
     }
-    let word: std::collections::HashSet<&str> = files.iter().map(|(n, _)| n.as_str()).filter(|n| n.to_lowercase().ends_with(".docx")).collect();
+    let mut add = |dir: &str, href: &str| {
+        if is_local_file(href) {
+            linked.extend(Some(local_target(dir, href)).filter(|t| word.contains(t.as_str())));
+        }
+    };
+    fn links(doc: &Node, dir: &str, add: &mut dyn FnMut(&str, &str)) {
+        doc.walk(&mut |n| n.marks.iter().filter(|m| m.kind == "link").filter_map(|m| m.attr_str("href")).for_each(|h| add(dir, h)));
+    }
+    let folder = |name: &str| name.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
+    for (name, page) in html {
+        let dir = folder(name);
+        links(&page.doc, &dir, &mut add);
+        page.discussions.iter().flatten().for_each(|c| links(&c.doc, &dir, &mut add));
+        page.attachments.iter().for_each(|(href, _)| add(&dir, href));
+    }
     for (name, data) in files {
         let lower = name.to_lowercase();
-        let html = lower.ends_with(".html") || lower.ends_with(".htm");
-        if !(html || lower.ends_with(".md") || lower.ends_with(".markdown")) {
+        if !(lower.ends_with(".md") || lower.ends_with(".markdown")) {
             continue;
         }
-        let dir = name.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        let dir = folder(name);
         let text = String::from_utf8_lossy(data);
-        if html {
-            let links = crate::html_import::link_targets(&text);
-            linked.extend(links.iter().filter(|h| is_local_file(h)).map(|h| local_target(dir, h)).filter(|t| word.contains(t.as_str())));
-            continue;
-        }
-        linked.extend(property_files(&text, dir, |f| word.contains(f)).iter().map(|h| local_target(dir, h)));
-        markdown::markdown_to_pm(&text).doc.walk(&mut |n| {
-            for m in n.marks.iter().filter(|m| m.kind == "link") {
-                if let Some(href) = m.attr_str("href").filter(|h| is_local_file(h)) {
-                    let target = local_target(dir, href);
-                    if target.to_lowercase().ends_with(".docx") {
-                        linked.insert(target);
-                    }
-                }
-            }
-        });
+        property_files(&text, &dir, |f| word.contains(f)).iter().for_each(|h| add(&dir, h));
+        links(&markdown::markdown_to_pm(&text).doc, &dir, &mut add);
     }
     linked
 }

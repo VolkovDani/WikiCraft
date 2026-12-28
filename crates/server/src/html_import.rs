@@ -20,6 +20,8 @@ pub struct HtmlPage {
     pub attachments: Vec<(String, String)>,
     /// Notion HTML export: the discussions below the page.
     pub discussions: Vec<Vec<notion_html::Comment>>,
+    /// Notion HTML export: the page is a database, its body the table that is in its CSV file too.
+    pub database: bool,
     /// Notion HTML export: the page's cover picture.
     pub cover: Option<String>,
 }
@@ -212,6 +214,7 @@ pub fn convert(src: &str) -> HtmlPage {
         parent_href,
         attachments,
         discussions: notion_html::discussions(&root),
+        database: notion_html::article(&root).is_some_and(notion_html::is_database),
         cover: notion_html::article(&root).and_then(notion_html::cover),
     }
 }

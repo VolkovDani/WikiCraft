@@ -229,13 +229,14 @@ async fn rows_of_one_title_get_their_own_properties() {
         let properties = format!(
             "<tr class=\"property-row property-row-status\"><th><span class=\"icon property-icon\"><img src=\"https://notion.example/icons/burst_gray.svg\"/></span>State</th>\
              <td><span class=\"status-value\"><div class=\"status-dot\"></div>{state}</span></td></tr>\
-             <tr class=\"property-row property-row-multi_select\"><th>Tags</th><td><span class=\"selected-value\">pump</span><span class=\"selected-value\">{state} valve</span></td></tr>"
+             <tr class=\"property-row property-row-multi_select\"><th>Tags</th><td><span class=\"selected-value\">pump</span><span class=\"selected-value\">{state} valve</span></td></tr>\
+             <tr class=\"property-row property-row-checkbox\"><th>Paid</th><td><input type=\"checkbox\" class=\"checkbox checkbox-on\" disabled=\"\"/></td></tr>"
         );
         page("Check", &properties, &format!("<p>It is {state}</p>"), "")
     };
     let states = ["Open", "Done", "Late", "New", "Held"];
-    let csv: String = states.iter().rev().map(|s| format!("Check,{s},\"pump, {s} valve\"\n")).collect();
-    let mut files = vec![(format!("Parts {}.csv", "a".repeat(32)), format!("Name,State,Tags\n{csv}"))];
+    let csv: String = states.iter().rev().map(|s| format!("Check,{s},\"pump, {s} valve\",Yes\n")).collect();
+    let mut files = vec![(format!("Parts {}.csv", "a".repeat(32)), format!("Name,State,Tags,Paid\n{csv}"))];
     files.extend(states.iter().enumerate().map(|(i, s)| (format!("Parts/Check {}.html", i.to_string().repeat(32)), row(s))));
     let files: Vec<(&str, &[u8])> = files.iter().map(|(n, d)| (n.as_str(), d.as_bytes())).collect();
     upload(&app, &owner, "SAME", zip(&files)).await;
@@ -285,5 +286,106 @@ async fn relations_lead_to_their_pages() {
         let (_, p) = app.get(&owner, &format!("/pages/{}/properties", ids[title])).await;
         let project = p["properties"].as_array().unwrap().iter().find(|q| q["key"] == "Project").unwrap_or_else(|| panic!("{title}: {p} {res}")).clone();
         assert_eq!((&project["type"], &project["value"]), (&json!("page"), &json!(ids["Moon base"])), "{title}: {p}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn word_files_linked_outside_the_content_stay_pages() {
+    let app = common::spawn().await;
+    let owner = app.setup().await;
+    app.post(&owner, "/spaces", json!({"key": "SITE", "name": "Site"})).await;
+    let mut word = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, data) in [
+        (
+            "[Content_Types].xml",
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        ),
+        (
+            "_rels/.rels",
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        ),
+        (
+            "word/document.xml",
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Opening hours</w:t></w:r></w:p></w:body></w:document>"#,
+        ),
+    ] {
+        word.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        word.write_all(data.as_bytes()).unwrap();
+    }
+    let word = word.finish().unwrap().into_inner();
+    let html = "<html><head><title>Home</title></head><body><nav><a href=\"menu.docx\">Menu</a></nav><p>See <a href=\"linked.docx\">this</a></p>\
+        <footer><a href=\"imprint.docx\">Imprint</a></footer></body></html>";
+    let data = zip(&[("site/home.html", html.as_bytes()), ("site/menu.docx", &word), ("site/imprint.docx", &word), ("site/linked.docx", &word)]);
+    let res = upload(&app, &owner, "SITE", data).await;
+    assert_eq!(res["attachments"], 1, "the one the text links to: {res}");
+    let ids = pages(&app, &owner, "SITE").await;
+    assert!(ids.contains_key("menu") && ids.contains_key("imprint") && !ids.contains_key("linked"), "{ids:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_exported_twice_is_one_page() {
+    let app = common::spawn().await;
+    let owner = app.setup().await;
+    app.post(&owner, "/spaces", json!({"key": "TWICE", "name": "Twice"})).await;
+    let database = |title: &str, folder: &str| {
+        let table = format!(
+            "<div class=\"collection-content-wrapper\"><table class=\"collection-content\"><thead><tr><th>Name</th><th>Files</th></tr></thead>\
+             <tbody><tr><td class=\"cell-title\">Pump</td><td><a href=\"{folder}/Pump/report.pdf\">report.pdf</a></td></tr></tbody></table></div><br/><br/>"
+        );
+        let comments = format!("<div><ul class=\"toggle\">{}</ul></div>", comment("Ada Example", "Oct 13, 2026, 11:30 AM", "<div>Is it complete?</div>"));
+        page(title, "", &table, &comments)
+            .replace("<p class=\"page-description\" dir=\"auto\"></p>", "<p class=\"page-description\" dir=\"auto\">All spare parts</p>")
+            .replace("<header>", "<header><img class=\"page-cover-image\" src=\"https://notion.example/cover.jpg\"/>")
+    };
+    let id = |c: &str| c.repeat(32);
+    let data = zip(&[
+        (&format!("Parts {}.html", id("a")), database("Parts and tools", "Parts").as_bytes()),
+        (&format!("Parts {}.csv", id("a")), b"Name,Files\nPump,Parts/Pump/report.pdf\n"),
+        (&format!("Parts/Pump {}.html", id("b")), page("Pump", "", "<p>Notes</p>", "").as_bytes()),
+        ("Parts/Pump/report.pdf", b"%PDF-1.4 report"),
+        // without pages for its rows, so without a folder
+        (
+            &format!("Empty {}.html", id("c")),
+            page("Empty", "", "<div class=\"collection-content-wrapper\"><table class=\"collection-content\"><tr><th>Name</th></tr></table></div>", "")
+                .as_bytes(),
+        ),
+        (&format!("Empty {}.csv", id("c")), b"Name\nNothing\n"),
+    ]);
+    let res = upload(&app, &owner, "TWICE", data).await;
+    assert_eq!((&res["pages"], &res["attachments"]), (&json!(3), &json!(1)), "{res}");
+    let ids = pages(&app, &owner, "TWICE").await;
+    let (_, p) = app.get(&owner, &format!("/pages/{}", ids["Parts and tools"])).await;
+    let kinds: Vec<&str> = p["content"]["content"].as_array().unwrap().iter().map(|n| n["type"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["paragraph", "table"], "the description, then the table: {p}");
+    assert!(p["content"]["content"][0].to_string().contains("All spare parts"), "{p}");
+    assert_eq!(p["cover"], "https://notion.example/cover.jpg");
+    assert!(p["content"].to_string().contains(&format!("/pages/{}", ids["Pump"])), "the table of the CSV file: {p}");
+    assert_eq!(app.get(&owner, &format!("/pages/{}/comments", ids["Parts and tools"])).await.1.as_array().unwrap().len(), 1);
+    let versions: Vec<i32> = sqlx::query_scalar("SELECT v.version FROM attachment_versions v").fetch_all(&app.state.db).await.unwrap();
+    assert_eq!(versions, [1]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn checkboxes_of_rows_that_the_csv_file_leaves_out() {
+    let app = common::spawn().await;
+    let owner = app.setup().await;
+    app.post(&owner, "/spaces", json!({"key": "CHECK", "name": "Check"})).await;
+    let row = |title: &str, on: &str| {
+        let properties = format!(
+            "<tr class=\"property-row property-row-checkbox\"><th>Paid</th><td><input type=\"checkbox\" class=\"checkbox checkbox-{on}\" disabled=\"\"/></td></tr>"
+        );
+        page(title, &properties, "<p>Text</p>", "")
+    };
+    let data = zip(&[
+        (&format!("Bills {}.csv", "a".repeat(32)), b"Name,Paid\nWater,Yes\n"),
+        (&format!("Bills/Water {}.html", "b".repeat(32)), row("Water", "on").as_bytes()),
+        (&format!("Bills/Power {}.html", "c".repeat(32)), row("Power", "on").as_bytes()),
+        (&format!("Bills/Gas {}.html", "d".repeat(32)), row("Gas", "off").as_bytes()),
+    ]);
+    upload(&app, &owner, "CHECK", data).await;
+    let ids = pages(&app, &owner, "CHECK").await;
+    for (title, value) in [("Water", "Yes"), ("Power", "Yes"), ("Gas", "No")] {
+        let (_, p) = app.get(&owner, &format!("/pages/{}/properties", ids[title])).await;
+        assert_eq!(p["properties"][0]["value"], value, "{title}: {p}");
     }
 }

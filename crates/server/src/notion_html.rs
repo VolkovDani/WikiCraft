@@ -39,6 +39,12 @@ pub fn content(article: &Element) -> Element {
     element("div", &[], children)
 }
 
+/// Whether the page is a database itself. (Those within a page have a `collection-content`
+/// around their table and their name.)
+pub fn is_database(article: &Element) -> bool {
+    find(article, &|e| has_class(e, "page-body")).is_some_and(|b| b.elements().any(|e| has_class(e, "collection-content-wrapper")))
+}
+
 /// The properties of a database row as the lines Notion's Markdown export has for them:
 /// `# Title`, then `Key: value` with several values separated by commas.
 pub fn property_lines(src: &str) -> String {
@@ -59,7 +65,14 @@ pub fn property_lines(src: &str) -> String {
             Some(href) => format!("{} ({href})", text_of(e)),
             None => text_of(e),
         };
-        let value = if values.is_empty() { text_of(cell) } else { values.into_iter().map(text).collect::<Vec<_>>().join(", ") };
+        let value = if let Some(checkbox) = find(cell, &|e| has_class(e, "checkbox")) {
+            // as in the CSV file
+            if has_class(checkbox, "checkbox-on") { "Yes".into() } else { "No".into() }
+        } else if values.is_empty() {
+            text_of(cell)
+        } else {
+            values.into_iter().map(text).collect::<Vec<_>>().join(", ")
+        };
         if !value.is_empty() {
             out.push_str(&format!("{}: {value}\n", text_of(key)));
         }
@@ -205,12 +218,12 @@ fn callout(el: &Element) -> Element {
     adf("panel", ("panel-type", kind), content)
 }
 
-/// A toggle, or a heading that folds.
+/// A toggle, or a heading that folds. Its title is text only: links in it go below.
 fn toggle(el: &Element) -> Element {
-    let title = el.child("summary").map(text_of).unwrap_or_default();
-    let mut content = rewritten(el);
-    content.children.retain(|c| !matches!(c, Dom::Element(e) if e.name == "summary"));
-    adf("expand", ("title", &title), content.children)
+    let summary = el.child("summary");
+    let mut content = summary.map(links_in_lines).unwrap_or_default();
+    content.extend(rewritten(el).children.into_iter().filter(|c| !matches!(c, Dom::Element(e) if e.name == "summary")));
+    adf("expand", ("title", &summary.map(text_of).unwrap_or_default()), content)
 }
 
 /// An item of a to-do list, with what is indented below it.
@@ -272,6 +285,32 @@ mod tests {
         let d = &p.doc.content[0];
         assert_eq!(wikicraft_doc_model::text::plain_text(&d.content[0]).trim(), "More here");
         assert_eq!(wikicraft_doc_model::text::plain_text(&d.content[1]).trim(), "Hidden");
+    }
+
+    #[test]
+    fn links_in_the_title_of_a_toggle_stay() {
+        let p =
+            page("<details class=\"toggle\"><summary>See <a href=\"T/plan.docx\">the plan</a></summary><div class=\"indented\"><p>Hidden</p></div></details>");
+        let d = &p.doc.content[0];
+        assert_eq!(wikicraft_doc_model::text::plain_text(&d.content[0]).trim(), "See the plan");
+        let s = d.content[1].to_json().to_string();
+        assert!(s.contains("T/plan.docx") && s.contains("Hidden"), "{s}");
+    }
+
+    #[test]
+    fn checkbox_properties_have_a_value() {
+        let row = |state: &str| {
+            format!(
+                "<tr class=\"property-row property-row-checkbox\"><th>Paid</th><td><input type=\"checkbox\" class=\"checkbox checkbox-{state}\"/></td></tr>"
+            )
+        };
+        let lines = |state: &str| {
+            super::property_lines(&format!(
+                "<article class=\"page\"><h1 class=\"page-title\">Water</h1><table class=\"properties\"><tbody>{}</tbody></table><div class=\"page-body\"></div></article>",
+                row(state)
+            ))
+        };
+        assert_eq!((lines("on").as_str(), lines("off").as_str()), ("# Water\n\nPaid: Yes\n", "# Water\n\nPaid: No\n"));
     }
 
     #[test]
