@@ -1,5 +1,5 @@
 //! What is particular to the pages of Notion's HTML export: the blocks that plain HTML has no
-//! element for (callouts, toggles, to-do lists), the files of a database row and the page's
+//! element for (callouts, toggles, to-do lists, equations, columns, bookmarks), the files of a database row and the page's
 //! comments. The blocks are rewritten to the elements Confluence has for them, so that one
 //! converter handles both.
 
@@ -65,7 +65,7 @@ pub fn is_database(article: &Element) -> bool {
 /// The properties of a database row as the lines Notion's Markdown export has for them:
 /// `# Title`, then `Key: value` with several values separated by commas.
 pub fn property_lines(page: &Element) -> String {
-    let title = find(page, &|e| has_class(e, "page-title")).map(text_of).unwrap_or_default();
+    let title = find(page, &|e| has_class(e, "page-title")).map(title).unwrap_or_default();
     let mut rows = Vec::new();
     outermost(page, &|e| has_class(e, "property-row"), &mut rows);
     let mut out = format!("# {title}\n\n");
@@ -220,7 +220,9 @@ fn rewritten_children(el: &Element, without: Option<&str>) -> Vec<Dom> {
         if is_icon(c) || is_empty_link(c) || without == Some(c.name.as_str()) {
             continue;
         }
-        if c.name == "aside" && has_class(c, "callout") {
+        if let Some(block) = own_block(c) {
+            children.extend(block.into_iter().map(Dom::Element));
+        } else if c.name == "aside" && has_class(c, "callout") {
             children.push(Dom::Element(callout(c)));
         } else if c.name == "details" {
             children.push(Dom::Element(toggle(c)));
@@ -234,6 +236,131 @@ fn rewritten_children(el: &Element, without: Option<&str>) -> Vec<Dom> {
         }
     }
     children
+}
+
+/// The blocks that have a macro or a layout of Confluence to become: equations, columns, bookmarks,
+/// code and the table of contents.
+fn own_block(el: &Element) -> Option<Vec<Element>> {
+    let has = |class: &str| has_class(el, class);
+    match el.name.as_str() {
+        "figure" if has("equation") => equation(el, "mathblock"),
+        "span" if is_inline_equation(el) => equation(el, "mathinline"),
+        "nav" if has("table_of_contents") => Some(vec![element("ac:structured-macro", &[("ac:name", "toc")], vec![])]),
+        "div" if has("column-list") => columns(el),
+        "a" if has("bookmark") => bookmark(el),
+        // an equation can't be a link: its source is the text of the link
+        "a" if el.attr("href").is_some() && find(el, &is_inline_equation).is_some() && find(el, &|e| e.name == "img").is_none() => {
+            let text = el.text();
+            let space = |there: bool| if there { " " } else { "" };
+            let (before, after) = (space(text.starts_with(char::is_whitespace)), space(text.ends_with(char::is_whitespace)));
+            let children = vec![Dom::Text(format!("{before}{}{after}", title(el)))];
+            Some(vec![Element { name: el.name.clone(), attrs: el.attrs.clone(), children }])
+        }
+        "pre" => Some(vec![code(el)]),
+        // Notion writes one for every bookmark and picture
+        "figcaption" if is_blank(el) => Some(vec![]),
+        _ => None,
+    }
+}
+
+fn macro_of(name: &str, parameter: &str, value: &str) -> Element {
+    let parameter = element("ac:parameter", &[("ac:name", parameter)], vec![Dom::Text(value.into())]);
+    element("ac:structured-macro", &[("ac:name", name)], vec![Dom::Element(parameter)])
+}
+
+fn is_blank(el: &Element) -> bool {
+    text_of(el).is_empty() && find(el, &|e| e.name == "img").is_none()
+}
+
+/// What `el` has besides the elements in it that became a block. With a missing end tag, that can be
+/// the rest of the page.
+fn besides(el: &Element, pred: &dyn Fn(&Element) -> bool) -> Option<Element> {
+    fn copy(el: &Element, pred: &dyn Fn(&Element) -> bool) -> Element {
+        let children = el.children.iter().filter_map(|c| match c {
+            Dom::Element(e) if pred(e) => None,
+            Dom::Element(e) => Some(Dom::Element(copy(e, pred))),
+            text => Some(text.clone()),
+        });
+        Element { name: el.name.clone(), attrs: el.attrs.clone(), children: children.collect() }
+    }
+    let rest = copy(el, pred);
+    (!is_blank(&rest)).then(|| element("div", &[], rewritten(&rest).children))
+}
+
+fn is_inline_equation(el: &Element) -> bool {
+    has_class(el, "notion-text-equation-token") || has_class(el, "katex")
+}
+
+fn equation(el: &Element, name: &str) -> Option<Vec<Element>> {
+    let mut blocks = vec![macro_of(name, "body", &tex(el)?)];
+    if !has_class(el, "katex") {
+        // only the one just read: with a missing end tag, there can be others
+        let read = find(el, &|e| has_class(e, "katex") && tex(e).is_some());
+        blocks.extend(besides(el, &|e| read.is_some_and(|read| std::ptr::eq(read, e))).map(|rest| Element { name: el.name.clone(), ..rest }));
+    }
+    Some(blocks)
+}
+
+/// The source of an equation. The markup around it repeats the equation as drawn text.
+fn tex(el: &Element) -> Option<String> {
+    let source = find(el, &|e| e.name == "annotation" && e.attr("encoding") == Some("application/x-tex"))?.text();
+    Some(source.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Columns next to each other. Notion can wrap each of them in another `<div>`.
+fn columns(el: &Element) -> Option<Vec<Element>> {
+    let is_column = |e: &Element| has_class(e, "column");
+    let mut found = Vec::new();
+    outermost(el, &is_column, &mut found);
+    if found.is_empty() {
+        return None;
+    }
+    let cells = found.into_iter().map(|column| Dom::Element(element("ac:layout-cell", &[], rewritten(column).children)));
+    let section = element("ac:layout-section", &[], cells.collect());
+    let mut blocks = vec![element("ac:layout", &[], vec![Dom::Element(section)])];
+    blocks.extend(besides(el, &is_column));
+    Some(blocks)
+}
+
+/// The card of a web page: a link with its title, and its description below.
+fn bookmark(a: &Element) -> Option<Vec<Element>> {
+    let href = a.attr("href")?;
+    let part = |class: &str| find(a, &|e| has_class(e, class)).map(text_of).filter(|t| !t.is_empty());
+    let title = part("bookmark-title").or_else(|| {
+        let text = text_of(a);
+        (find(a, &|e| has_class(e, "bookmark-info")).is_none() && !text.is_empty()).then_some(text)
+    });
+    let title = title.unwrap_or_else(|| href.into());
+    let link = element("a", &[("href", href)], vec![Dom::Text(title)]);
+    let mut lines = vec![element("p", &[], vec![Dom::Element(link)])];
+    lines.extend(part("bookmark-description").map(|d| element("p", &[], vec![Dom::Text(d)])));
+    Some(lines)
+}
+
+/// Code with its language: `<pre><code class="language-Plain Text">`.
+fn code(pre: &Element) -> Element {
+    fn collect(el: &Element, out: &mut String) {
+        for c in &el.children {
+            match c {
+                Dom::Text(t) => out.push_str(t),
+                Dom::Element(e) if e.name == "br" => out.push('\n'),
+                Dom::Element(e) => collect(e, out),
+            }
+        }
+    }
+    let mut text = String::new();
+    collect(pre, &mut text);
+    let language = pre.child("code").and_then(|c| c.attr("class")?.split_once("language-")).map(|(_, l)| l.trim().to_lowercase());
+    // the names the editor has for them
+    let language = match language.as_deref().unwrap_or("") {
+        "c++" => "cpp",
+        "c#" => "csharp",
+        "plain text" => "plaintext",
+        other => other,
+    };
+    let mut code = macro_of("code", "language", language);
+    code.children.push(Dom::Element(element("ac:plain-text-body", &[], vec![Dom::Text(text)])));
+    code
 }
 
 /// Notion writes every item as a list of its own: they join the list right before them.
@@ -304,8 +431,9 @@ fn title(summary: &Element) -> String {
         for c in &el.children {
             match c {
                 Dom::Text(t) => out.push_str(t),
-                Dom::Element(e) if e.name != "details" => collect(e, out),
-                _ => out.push(' '),
+                Dom::Element(e) if e.name == "details" => out.push(' '),
+                Dom::Element(e) if is_inline_equation(e) => out.push_str(&tex(e).unwrap_or_else(|| text_of(e))),
+                Dom::Element(e) => collect(e, out),
             }
         }
     }
@@ -395,12 +523,133 @@ mod tests {
         assert!(s.contains("T/plan.docx") && s.contains("Hidden"), "{s}");
     }
 
+    const KATEX: &str = "<span class=\"katex\"><span class=\"katex-mathml\"><math><semantics><mrow><mi>a</mi><mo>+</mo><msup><mi>b</mi><mn>2</mn></msup></mrow>\
+         <annotation encoding=\"application/x-tex\">a+b^2</annotation></semantics></math></span><span class=\"katex-html\" aria-hidden=\"true\">a+b2</span></span>";
+
+    fn inline_equation() -> String {
+        format!(
+            "<style>@import url('katex.css')</style><span class=\"notion-text-equation-token\" contenteditable=\"false\"><span></span><span>{KATEX}</span></span>"
+        )
+    }
+
+    #[test]
+    fn equations_keep_their_source() {
+        let p = page(&format!(
+            "<figure class=\"equation\"><style>@import url('katex.css')</style><div class=\"equation-container\">{KATEX}</div></figure><p>So {} holds</p>",
+            inline_equation()
+        ));
+        assert_eq!((p.doc.content[0].kind.as_str(), p.doc.content[0].attr_str("latex")), ("blockMath", Some("a+b^2")), "{:?}", p.doc);
+        let line = &p.doc.content[1].content;
+        assert_eq!(line.iter().map(|n| n.kind.as_str()).collect::<Vec<_>>(), ["text", "inlineMath", "text"], "{line:?}");
+        assert_eq!(line[1].attr_str("latex"), Some("a+b^2"));
+        // a title is text only
+        let p = page(&format!("<details><summary>With {}</summary><p>Hidden</p></details>", inline_equation()));
+        assert_eq!(wikicraft_doc_model::text::plain_text(&p.doc.content[0].content[0]).trim(), "With a+b^2");
+    }
+
+    #[test]
+    fn equations_in_other_places() {
+        let math = inline_equation();
+        // the wiki has no links on equations: the source is the link's text
+        let s = page(&format!("<p><a href=\"T/plan.html\">See {math}</a></p>")).doc.to_json().to_string();
+        assert!(s.contains("T/plan.html") && s.contains("See a+b^2"), "{s}");
+        let doc = page(&format!("<p><a href=\"T/plan.html\">See {math} </a>now, <a>{math}</a></p>")).doc;
+        let s = doc.to_json().to_string();
+        assert!(wikicraft_doc_model::text::plain_text(&doc).contains("a+b^2 now") && s.contains("inlineMath"), "{s}");
+        for block in [format!("<ul class=\"bulleted-list\"><li>In {math}</li></ul>"), format!("<table><tbody><tr><td>In {math}</td></tr></tbody></table>")] {
+            let s = page(&block).doc.to_json().to_string();
+            assert_eq!((s.matches("inlineMath").count(), s.matches("a+b2").count()), (1, 0), "{s}");
+        }
+        for equation in [math.as_str(), KATEX] {
+            let html = format!(
+                "<html><body><article class=\"page sans\"><h1 class=\"page-title\">Row</h1><table><tbody><tr class=\"property-row property-row-text\"><th>Rule</th>\
+                 <td>With {equation}</td></tr></tbody></table><div class=\"page-body\"></div></article></body></html>"
+            );
+            assert_eq!(convert(&html).properties, "# Row\n\nRule: With a+b^2\n");
+        }
+    }
+
+    #[test]
+    fn blocks_without_their_end_keep_what_follows() {
+        for block in [
+            "<div class=\"column-list\"><div class=\"column\"><p>A</p></div><div class=\"column\"><p>B</p></div>".to_string(),
+            format!("<figure class=\"equation\"><div class=\"equation-container\">{KATEX}</div>"),
+            format!("<p>So <span class=\"notion-text-equation-token\"><span>{KATEX}</span> it is</p>"),
+        ] {
+            let other = KATEX.replace("a+b^2", "c^3");
+            let doc = page(&format!("{block}<p>After {other}</p><img src=\"T/a.png\"/>")).doc;
+            let s = doc.to_json().to_string();
+            assert!(s.contains("After") && s.contains("c^3") && s.contains("T/a.png") && !s.contains("a+b2"), "{s}");
+            assert!(s.contains("\"columns\"") || s.contains("Math\""), "{s}");
+        }
+    }
+
+    #[test]
+    fn columns_stay_side_by_side() {
+        let column = |text: &str| format!("<div style=\"display:contents\"><div style=\"width:50%\" class=\"column\">{text}</div></div>");
+        let inner = format!("<div class=\"column-list\">{}{}</div>", column("<p>B</p>"), column("<p>C</p>"));
+        let p = page(&format!("<div class=\"column-list\">{}{}{}</div><p>After</p>", column("<p>A</p>"), column(&inner), column("")));
+        assert_eq!(p.doc.content.iter().map(|n| n.kind.as_str()).collect::<Vec<_>>(), ["columns", "paragraph"], "{:?}", p.doc);
+        let columns = &p.doc.content[0].content;
+        assert_eq!(
+            columns.iter().map(|c| (c.kind.as_str(), c.content[0].kind.as_str())).collect::<Vec<_>>(),
+            [("column", "paragraph"), ("column", "columns"), ("column", "paragraph")]
+        );
+        assert_eq!(columns[1].content[0].content.len(), 2);
+    }
+
+    #[test]
+    fn bookmarks_are_a_link_and_its_description() {
+        let bookmark = |title: &str, description: &str| {
+            format!(
+                "<figure><a href=\"https://example.com/\" class=\"bookmark source\"><div class=\"bookmark-info\"><div class=\"bookmark-text\">\
+                 <div class=\"bookmark-title\">{title}</div><div class=\"bookmark-description\">{description}</div></div><div class=\"bookmark-href\">\
+                 <img src=\"https://example.com/f.ico\" class=\"icon bookmark-icon\"/>https://example.com/</div></div>\
+                 <img src=\"https://example.com/i.png\" class=\"bookmark-image\"/></a><figcaption></figcaption></figure>"
+            )
+        };
+        let texts = |p: &HtmlPage| p.doc.content.iter().map(|n| wikicraft_doc_model::text::plain_text(n).trim().to_string()).collect::<Vec<_>>();
+        let p = page(&bookmark("Example", "About it"));
+        assert_eq!(texts(&p), ["Example", "About it"], "{:?}", p.doc);
+        let s = p.doc.to_json().to_string();
+        assert!(s.contains("\"href\":\"https://example.com/\"") && !s.contains("i.png"), "{s}");
+        assert_eq!(texts(&page(&bookmark("", ""))), ["https://example.com/"]);
+        assert_eq!(texts(&page("<a href=\"https://example.com/\" class=\"bookmark source\">My page</a>")), ["My page"]);
+        let s = page("<figure><figcaption><img src=\"T/a.png\"/></figcaption></figure>").doc.to_json().to_string();
+        assert!(s.contains("T/a.png"), "{s}");
+    }
+
+    #[test]
+    fn code_keeps_its_language() {
+        for (class, language) in [
+            ("language-JavaScript", Some("javascript")),
+            ("language-C++", Some("cpp")),
+            ("language-C#", Some("csharp")),
+            ("language-Plain Text", Some("plaintext")),
+            ("", None),
+        ] {
+            let p = page(&format!("<pre class=\"code code-wrap\"><code class=\"{class}\">a &lt; <span>b</span>;\n  c<br/>d</code></pre>"));
+            let c = &p.doc.content[0];
+            assert_eq!((c.kind.as_str(), c.attr_str("language")), ("codeBlock", language), "{class}");
+            assert_eq!(c.content[0].text.as_deref(), Some("a < b;\n  c\nd"), "{class}");
+        }
+    }
+
+    #[test]
+    fn a_table_of_contents_is_ours() {
+        let p = page(
+            "<nav class=\"block-color-gray table_of_contents\"><div class=\"table_of_contents-item\"><a class=\"table_of_contents-link\" href=\"#h\">One</a></div></nav><h1 id=\"h\">One</h1>",
+        );
+        assert_eq!(p.doc.content.iter().map(|n| n.kind.as_str()).collect::<Vec<_>>(), ["toc", "heading"], "{:?}", p.doc);
+    }
+
     #[test]
     fn deeply_nested_blocks() {
         for (open, close) in [
             ("<details class=\"toggle\"><summary>More</summary><div class=\"indented\">", "</div></details>"),
             ("<aside class=\"callout\"><div></div><div>", "</div></aside>"),
             ("<ul class=\"to-do-list\"><li>", "</li></ul>"),
+            ("<div class=\"column-list\"><div class=\"column\">", "</div></div>"),
         ] {
             let p = page(&format!("{}<p>Innermost</p>{}<p>After</p>", open.repeat(300), close.repeat(300)));
             let s = wikicraft_doc_model::text::plain_text(&p.doc);

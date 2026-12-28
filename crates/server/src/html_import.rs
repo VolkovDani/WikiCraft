@@ -56,7 +56,8 @@ impl Resolver for NoRefs {
 const RAW: &[&str] = &["script", "style", "noscript", "template", "textarea", "iframe", "svg", "math", "object"];
 
 /// Elements that are never page content.
-const DROP: &[&str] = &["head", "title", "nav", "form", "button", "input", "select", "option", "embed", "canvas", "video", "audio", "link", "meta", "base"];
+const DROP: &[&str] =
+    &["head", "title", "nav", "form", "button", "input", "select", "option", "embed", "canvas", "video", "audio", "link", "meta", "base", "annotation"];
 
 fn strip_raw(src: &str) -> String {
     let lower = src.to_ascii_lowercase(); // same byte offsets as `src`
@@ -75,7 +76,11 @@ fn strip_raw(src: &str) -> String {
             .find(|t| rest[1..].starts_with(**t) && rest[1 + t.len()..].chars().next().is_none_or(|c| c.is_ascii_whitespace() || c == '>' || c == '/'))
         {
             let close = format!("</{tag}");
-            rest.find(&close).map(|e| rest[e..].find('>').map(|g| at + e + g + 1).unwrap_or(src.len()))
+            let end = rest.find(&close);
+            if let Some(tex) = end.filter(|_| *tag == "math").and_then(|e| tex_annotation(&src[at..at + e])) {
+                out.push_str(tex);
+            }
+            end.map(|e| rest[e..].find('>').map(|g| at + e + g + 1).unwrap_or(src.len()))
         } else {
             out.push('<');
             i = at + 1;
@@ -85,6 +90,17 @@ fn strip_raw(src: &str) -> String {
     }
     out.push_str(&src[i..]);
     out
+}
+
+/// The element in a `<math>` with the equation's source, as KaTeX writes it. An importer that knows
+/// where equations are reads it; elsewhere it goes.
+fn tex_annotation(math: &str) -> Option<&str> {
+    const END: &str = "</annotation>";
+    let is_tex = |at: &usize| math[*at + 1..].split(['<', '>']).next().is_some_and(|tag| tag.contains("application/x-tex"));
+    let element = &math[math.match_indices("<annotation").map(|(at, _)| at).find(is_tex)?..];
+    let element = &element[..element.find(END)? + END.len()];
+    // text only
+    (element.matches('<').count() == 2).then_some(element)
 }
 
 pub(crate) fn has_class(el: &Element, class: &str) -> bool {
@@ -256,12 +272,33 @@ mod tests {
     }
 
     #[test]
+    fn equations_of_other_sites_have_their_text_once() {
+        let math = |inner: &str| format!("<html><body><p>So <span><math><mi>x</mi>{inner}</math></span><span>x2</span> holds</p></body></html>");
+        for inner in [
+            "<annotation encoding=\"application/x-tex\">x^2</annotation>",
+            "<annotation encoding=\"application/x-tex\">x<b>^2</b></annotation>",
+            "<annotation encoding=\"application/x-tex\">x^2",
+            "<annotation>x</annotation><annotation class=\"a\" encoding='application/x-tex'>x^2</annotation>",
+            "",
+        ] {
+            assert_eq!(wikicraft_doc_model::text::plain_text(&convert(&math(inner)).doc).trim(), "So x2 holds", "{inner}");
+        }
+    }
+
+    #[test]
     fn deeply_nested_elements() {
         for (open, close) in [("<div>", "</div>"), ("<b>", "</b>"), ("<blockquote>", "</blockquote>"), ("<ul><li>", "</li></ul>")] {
             let p = convert(&format!("<html><body>{}<p>Innermost</p>{}<p>After</p></body></html>", open.repeat(300), close.repeat(300)));
             let s = wikicraft_doc_model::text::plain_text(&p.doc);
             assert!(s.contains("Innermost") && s.contains("After"), "{open} {s}");
         }
+    }
+
+    #[test]
+    fn many_unfinished_annotations_take_linear_time() {
+        let start = std::time::Instant::now();
+        assert_eq!(tex_annotation(&"<annotation ".repeat(200_000)), None);
+        assert!(start.elapsed().as_secs() < 5);
     }
 
     #[test]
