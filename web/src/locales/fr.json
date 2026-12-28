@@ -467,6 +467,7 @@
  "Cell colour {name}": "Couleur de cellule {name}",
  "Center": "Centrer",
  "Change": "Changer",
+ "Change {property} of “{title}”": "Modifier {property} de « {title} »",
  "Change cover": "Changer la couverture",
  "Change e-mail settings": "Modifier les réglages des e-mails",
  "Change icon": "Changer l’icône",
@@ -2216,6 +2217,5 @@
  "Your task is due: “{task}” on “{title}”": "Votre tâche arrive à échéance : « {task} » sur « {title} »",
  "Your task is due: “{value}” on {pageTitle}": "Votre tâche arrive à échéance : « {value} » dans {pageTitle}",
  "yourself (valid for 7 days):": "par vos propres moyens (valable 7 jours) :",
- "YouTube, Loom, Figma, Miro… or a preview card for any page": "YouTube, Loom, Figma, Miro… ou une carte d’aperçu pour n’importe quelle page",
- "Change {property} of “{title}”": "Modifier {property} de « {title} »"
+ "YouTube, Loom, Figma, Miro… or a preview card for any page": "YouTube, Loom, Figma, Miro… ou une carte d’aperçu pour n’importe quelle page"
 }

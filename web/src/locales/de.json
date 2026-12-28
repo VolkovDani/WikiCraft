@@ -450,6 +450,7 @@
  "Cell colour {name}": "Zellenfarbe {name}",
  "Center": "Zentrieren",
  "Change": "Ändern",
+ "Change {property} of “{title}”": "{property} von „{title}“ ändern",
  "Change cover": "Titelbild ändern",
  "Change e-mail settings": "E-Mail-Einstellungen ändern",
  "Change icon": "Symbol ändern",
@@ -2189,6 +2190,5 @@
  "Your task is due: “{task}” on “{title}”": "Deine Aufgabe ist fällig: „{task}“ auf „{title}“",
  "Your task is due: “{value}” on {pageTitle}": "Deine Aufgabe ist fällig: „{value}“ auf {pageTitle}",
  "yourself (valid for 7 days):": "selbst weiter (7 Tage gültig):",
- "YouTube, Loom, Figma, Miro… or a preview card for any page": "YouTube, Loom, Figma, Miro… oder eine Vorschaukarte für jede beliebige Seite",
- "Change {property} of “{title}”": "{property} von „{title}“ ändern"
+ "YouTube, Loom, Figma, Miro… or a preview card for any page": "YouTube, Loom, Figma, Miro… oder eine Vorschaukarte für jede beliebige Seite"
 }
