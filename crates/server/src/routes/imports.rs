@@ -726,33 +726,50 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
         };
         if !row_pages.is_empty() {
             let headers: Vec<String> = rows[0].iter().map(|h| crate::routes::properties::clean_key(h).chars().take(100).collect()).collect();
-            let kinds: Vec<&str> = (0..headers.len()).map(|c| column_kind(rows.iter().skip(1).filter_map(|r| r.get(c)).map(|v| v.trim()))).collect();
+            let mut kinds: Vec<&str> = (0..headers.len()).map(|c| column_kind(rows.iter().skip(1).filter_map(|r| r.get(c)).map(|v| v.trim()))).collect();
+            let mut keys = std::collections::HashSet::new();
+            let columns: Vec<usize> = (1..headers.len()).filter(|c| !headers[*c].is_empty() && keys.insert(headers[*c].to_lowercase())).take(50).collect();
+            // date ranges: the column has their starts, a property after it their ends
+            let mut ends: HashMap<usize, String> = HashMap::new();
+            for &c in columns.iter().filter(|c| relations[**c].is_none()) {
+                let is_range = |v: &String| matches!(notion_dates(v), Some((start, Some(end))) if start != end);
+                if kinds[c] != "date" || !rows.iter().skip(1).filter_map(|r| r.get(c)).any(is_range) {
+                    continue;
+                }
+                if columns.len() + ends.len() < 50 {
+                    ends.insert(c, end_key(&headers[c], &mut keys));
+                } else {
+                    // no room for another property: the text has both
+                    kinds[c] = "text";
+                }
+            }
             for (r, pid) in rows.iter().zip(&page_of_row).skip(1).take(5000) {
                 let Some(pid) = pid else { continue };
-                let mut seen = std::collections::HashSet::new();
-                let props: Vec<crate::routes::properties::PropertyIn> = headers
-                    .iter()
-                    .enumerate()
-                    .skip(1)
-                    .filter(|(_, h)| !h.is_empty() && seen.insert(h.to_lowercase()))
-                    .take(50)
-                    .map(|(c, h)| {
-                        let v = r.get(c).map(|v| v.trim()).unwrap_or("");
-                        if let Some(most) = relations[c] {
-                            let (kind, value) = relation_value(&related(c, v), most > 1);
-                            return crate::routes::properties::PropertyIn { key: h.clone(), kind: kind.into(), value };
-                        }
-                        let files = shown_files(v, dir, find_file);
-                        let value = match kinds[c] {
-                            _ if v.is_empty() => Value::Null,
-                            // files: their names (the page links to them)
-                            _ if files.is_some() => Value::String(files.unwrap_or_default().chars().take(5000).collect()),
-                            "date" => notion_date(v).map(|d| Value::String(d.to_string())).unwrap_or(Value::Null),
-                            _ => Value::String(v.chars().take(5000).collect()),
-                        };
-                        crate::routes::properties::PropertyIn { key: h.clone(), kind: kinds[c].into(), value }
-                    })
-                    .collect();
+                let mut props: Vec<crate::routes::properties::PropertyIn> = Vec::new();
+                for &c in &columns {
+                    let mut add =
+                        |key: &str, kind: &str, value: Value| props.push(crate::routes::properties::PropertyIn { key: key.into(), kind: kind.into(), value });
+                    let v = r.get(c).map(|v| v.trim()).unwrap_or("");
+                    if let Some(most) = relations[c] {
+                        let (kind, value) = relation_value(&related(c, v), most > 1);
+                        add(&headers[c], kind, value);
+                        continue;
+                    }
+                    let date = |d: Option<chrono::NaiveDate>| d.map(|d| Value::String(d.to_string())).unwrap_or(Value::Null);
+                    let dates = notion_dates(v);
+                    let files = shown_files(v, dir, find_file);
+                    let value = match kinds[c] {
+                        _ if v.is_empty() => Value::Null,
+                        // files: their names (the page links to them)
+                        _ if files.is_some() => Value::String(files.unwrap_or_default().chars().take(5000).collect()),
+                        "date" => date(dates.map(|(start, _)| start)),
+                        _ => Value::String(v.chars().take(5000).collect()),
+                    };
+                    add(&headers[c], kinds[c], value);
+                    if let Some(key) = ends.get(&c) {
+                        add(key, "date", date(dates.and_then(|(_, end)| end)));
+                    }
+                }
                 if props.is_empty() {
                     continue;
                 }
@@ -1429,10 +1446,10 @@ fn front_matter(fm: &str) -> (Option<String>, Vec<String>) {
     (title, labels)
 }
 
-/// A date as Notion writes it (`December 1, 2026`, `2026/12/01`, ISO, with a time, or the start
-/// of a range `… → …`).
+/// A date as Notion writes it (`December 1, 2026`, `2026/12/01`, ISO, or with a time). Not
+/// `09/11/2026`: whether the day or the month comes first depends on the column's settings.
 fn notion_date(v: &str) -> Option<chrono::NaiveDate> {
-    let v = v.split('→').next().unwrap_or(v).trim();
+    let v = v.trim();
     for f in ["%Y-%m-%d", "%B %d, %Y", "%b %d, %Y", "%Y/%m/%d"] {
         if let Ok(d) = chrono::NaiveDate::parse_from_str(v, f) {
             return Some(d);
@@ -1446,6 +1463,29 @@ fn notion_date(v: &str) -> Option<chrono::NaiveDate> {
     None
 }
 
+/// A date, or the start and the end of a range `… → …`. A range is only one if both can be read.
+fn notion_dates(v: &str) -> Option<(chrono::NaiveDate, Option<chrono::NaiveDate>)> {
+    let Some((start, end)) = v.split_once('→') else { return Some((notion_date(v)?, None)) };
+    let start = notion_date(start)?;
+    // a range within a day ends with a time only
+    let is_time = ["%I:%M %p", "%H:%M"].iter().any(|f| chrono::NaiveTime::parse_from_str(end.trim(), f).is_ok());
+    let end = if is_time { start } else { notion_date(end)? };
+    Some((start, Some(end)))
+}
+
+/// A name for the ends of a column's date ranges that isn't in use (`used`: lowercase).
+fn end_key(column: &str, used: &mut std::collections::HashSet<String>) -> String {
+    let column: String = column.chars().take(85).collect();
+    let column = column.trim_end();
+    let mut key = format!("{column} (end)");
+    let mut n = 2;
+    while !used.insert(key.to_lowercase()) {
+        key = format!("{column} (end {n})");
+        n += 1;
+    }
+    key
+}
+
 /// The property type a database column's values fit: number, date, web address, select
 /// (a few short values that repeat), multi-select (lists of them) or text.
 fn column_kind<'a>(values: impl Iterator<Item = &'a str>) -> &'static str {
@@ -1456,7 +1496,7 @@ fn column_kind<'a>(values: impl Iterator<Item = &'a str>) -> &'static str {
     if values.iter().all(|v| v.parse::<f64>().is_ok_and(f64::is_finite)) {
         return "number";
     }
-    if values.iter().all(|v| notion_date(v).is_some()) {
+    if values.iter().all(|v| notion_dates(v).is_some()) {
         return "date";
     }
     if values.iter().all(|v| (v.starts_with("https://") || v.starts_with("http://")) && !v.contains(char::is_whitespace)) {
@@ -1471,7 +1511,7 @@ fn column_kind<'a>(values: impl Iterator<Item = &'a str>) -> &'static str {
     }
     // Notion writes the labels of a multi-select and the names of several people as `Ann, Ben`
     let labels: Vec<&str> = values.iter().flat_map(|v| v.split(", ")).collect();
-    if are_labels(&labels, 50) && !values.iter().any(|v| notion_date(v).is_some()) {
+    if are_labels(&labels, 50) && !values.iter().any(|v| v.split('→').any(|d| notion_date(d).is_some())) {
         return "multiselect";
     }
     "text"
@@ -1829,12 +1869,33 @@ mod tests {
         let people: Vec<String> = (0..60).map(|i| format!("Person {}, Person {}", i % 30, (i + 1) % 30)).collect();
         assert_eq!(column_kind(people.iter().map(String::as_str)), "multiselect", "a team has more names than a select has states");
         assert_eq!(column_kind(["December 1, 2026", "open", "December 1, 2026"].into_iter()), "text", "a date is no list");
-        assert_eq!(notion_date("December 1, 2026 → December 5, 2026"), chrono::NaiveDate::from_ymd_opt(2026, 12, 1));
         let keys = ["Status", "Owner", "Due date"];
         assert_eq!(property_line_keys("Status: Active Owner: Ann Lee Due date: December 1, 2026", &keys), keys);
         assert_eq!(property_line_keys("Owner:", &keys), ["Owner"]);
         assert!(property_line_keys("Status: Active and then some prose. Details: more", &keys[1..]).is_empty());
         assert!(property_line_keys("Details follow.", &keys).is_empty());
+    }
+
+    #[test]
+    fn notion_date_ranges() {
+        let day = |d: u32| chrono::NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+        assert_eq!(notion_dates("December 1, 2026"), Some((day(1), None)));
+        assert_eq!(notion_dates("December 1, 2026 → December 5, 2026"), Some((day(1), Some(day(5)))));
+        assert_eq!(notion_dates("2026/12/01 → 2026/12/05"), Some((day(1), Some(day(5)))));
+        assert_eq!(notion_dates("December 1, 2026 3:00 PM → December 2, 2026 9:00 AM"), Some((day(1), Some(day(2)))));
+        assert_eq!(notion_dates("December 1, 2026 3:00 PM → 4:30 PM"), Some((day(1), Some(day(1)))));
+        // the day or the month first? Such columns, and ranges without a readable end, stay text
+        for text in ["09/11/2026", "09/11/2026 → 11/11/2026", "December 1, 2026 → open", "open → December 1, 2026", "December 1, 2026 →", ""] {
+            assert_eq!(notion_dates(text), None, "{text}");
+        }
+        assert_eq!(column_kind(["December 1, 2026 → December 5, 2026", "December 9, 2026"].into_iter()), "date");
+        assert_eq!(column_kind(["December 1, 2026 → open", "December 1, 2026 → open"].into_iter()), "text");
+        assert_eq!(column_kind(["December 1, 2026 → soon", "December 1, 2026 → later"].into_iter()), "text", "a date is no list");
+
+        let mut used = std::collections::HashSet::from(["due".to_string(), "due (end)".to_string()]);
+        assert_eq!(end_key("Due", &mut used), "Due (end 2)");
+        assert_eq!(end_key("Paid", &mut used), "Paid (end)");
+        assert!(end_key(&"x".repeat(100), &mut used).chars().count() <= 100);
     }
 
     #[test]

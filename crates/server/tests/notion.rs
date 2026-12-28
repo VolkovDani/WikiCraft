@@ -363,6 +363,92 @@ async fn notion_rows_without_a_title_or_a_csv_line() {
     }
 }
 
+/// `May 13, 2026 → May 23, 2026`: the column has the start, a second one the end.
+#[tokio::test(flavor = "multi_thread")]
+async fn notion_date_ranges_keep_their_end() {
+    let app = common::spawn().await;
+    let owner = app.setup().await;
+    app.post(&owner, "/spaces", json!({"key": "RANGES", "name": "Date ranges"})).await;
+    let id = |c: &str| c.repeat(32);
+    let export = zip(&[
+        (
+            &format!("Trips {}_all.csv", id("1")),
+            "Name,Due,Paid,Seen,Status\n\
+             Lake,\"May 13, 2026 → May 23, 2026\",\"May 1, 2026\",09/11/2026 → 11/11/2026,Open\n\
+             Hill,\"June 2, 2026\",,01/12/2026,Open\n\
+             Cave,,\"May 2, 2026\",,Done\n"
+                .as_bytes(),
+        ),
+        (
+            &format!("Trips/Lake {}.md", id("2")),
+            "# Lake\n\nDue: May 13, 2026 → May 23, 2026\nPaid: May 1, 2026\nSeen: 09/11/2026 → 11/11/2026\nStatus: Open\n\nBring a tent.\n".as_bytes(),
+        ),
+        (&format!("Trips/Hill {}.md", id("3")), b"# Hill\n"),
+        (&format!("Trips/Cave {}.md", id("4")), b"# Cave\n"),
+    ]);
+    let form = reqwest::multipart::Form::new().text("spaceKey", "RANGES").part("file", reqwest::multipart::Part::bytes(export).file_name("export.zip"));
+    let r = owner.post(app.url("/imports/markdown")).multipart(form).send().await.unwrap();
+    assert_eq!(r.status(), 201, "{}", r.text().await.unwrap());
+
+    let (_, tree) = app.get(&owner, "/spaces/RANGES/tree").await;
+    let page = async |title: &str| {
+        let node = tree["nodes"].as_array().unwrap().iter().find(|n| n["title"] == title).unwrap();
+        app.get(&owner, &format!("/pages/{}", node["id"].as_str().unwrap())).await.1
+    };
+    let props = async |title: &str| -> Vec<(String, String, Value)> {
+        let page = page(title).await;
+        let props = page["properties"].as_array().unwrap().iter();
+        props.map(|p| (p["key"].as_str().unwrap().into(), p["type"].as_str().unwrap().into(), p["value"].clone())).collect()
+    };
+    let prop = |key: &str, kind: &str, value: Value| (key.to_string(), kind.to_string(), value);
+    assert_eq!(
+        props("Lake").await,
+        [
+            prop("Due", "date", json!("2026-05-13")),
+            prop("Due (end)", "date", json!("2026-05-23")),
+            prop("Paid", "date", json!("2026-05-01")),
+            // day or month first? The text stays as it is
+            prop("Seen", "text", json!("09/11/2026 → 11/11/2026")),
+            prop("Status", "select", json!("Open")),
+        ]
+    );
+    // every row has the same properties, as with empty values
+    assert_eq!(props("Hill").await[..2], [prop("Due", "date", json!("2026-06-02")), prop("Due (end)", "date", Value::Null)]);
+    assert_eq!(props("Cave").await[..2], [prop("Due", "date", Value::Null), prop("Due (end)", "date", Value::Null)]);
+    // the property lines go from the text, the table shows the range as Notion does
+    let lake = page("Lake").await["content"].to_string();
+    assert!(lake.contains("Bring a tent.") && !lake.contains("May"), "{lake}");
+    assert!(page("Trips").await["content"].to_string().contains("May 13, 2026 → May 23, 2026"));
+}
+
+/// The end of a range needs a free name, and room among the 50 properties of a page.
+#[tokio::test(flavor = "multi_thread")]
+async fn notion_date_ranges_find_a_name_and_room_for_their_end() {
+    let app = common::spawn().await;
+    let owner = app.setup().await;
+    app.post(&owner, "/spaces", json!({"key": "ROOM", "name": "Room"})).await;
+    let id = |c: &str| c.repeat(32);
+    let range = "\"May 13, 2026 → May 23, 2026\"";
+    // `Due`, `Stay`, `due (END)` and 46 more are 49 columns: there is room for one end
+    let (names, values): (Vec<String>, Vec<&str>) = (1..=46).map(|i| (format!("N{i}"), "1")).unzip();
+    let csv = format!("Name,Due,Stay,due (END),{}\nLake,{range},{range},later,{}\n", names.join(","), values.join(","));
+    let export = zip(&[(&format!("Trips {}_all.csv", id("1")), csv.as_bytes()), (&format!("Trips/Lake {}.md", id("2")), b"# Lake\n")]);
+    let form = reqwest::multipart::Form::new().text("spaceKey", "ROOM").part("file", reqwest::multipart::Part::bytes(export).file_name("export.zip"));
+    let r = owner.post(app.url("/imports/markdown")).multipart(form).send().await.unwrap();
+    assert_eq!(r.status(), 201, "{}", r.text().await.unwrap());
+
+    let (_, tree) = app.get(&owner, "/spaces/ROOM/tree").await;
+    let lake = tree["nodes"].as_array().unwrap().iter().find(|n| n["title"] == "Lake").unwrap()["id"].as_str().unwrap();
+    let (_, p) = app.get(&owner, &format!("/pages/{lake}/properties")).await;
+    let props = p["properties"].as_array().unwrap();
+    assert_eq!(props.len(), 50, "{p}");
+    let first: Vec<_> = props[..4].iter().map(|p| (p["key"].as_str().unwrap(), p["type"].as_str().unwrap(), p["value"].as_str().unwrap())).collect();
+    assert_eq!(
+        first,
+        [("Due", "date", "2026-05-13"), ("Due (end 2)", "date", "2026-05-23"), ("Stay", "text", "May 13, 2026 → May 23, 2026"), ("due (END)", "text", "later"),]
+    );
+}
+
 /// Notion writes line breaks inside table cells as they are.
 #[tokio::test(flavor = "multi_thread")]
 async fn line_breaks_in_table_cells_keep_the_table() {
