@@ -309,6 +309,19 @@ mod tests {
     }
 
     #[test]
+    fn deeply_nested_blocks() {
+        for (open, close) in [
+            ("<details class=\"toggle\"><summary>More</summary><div class=\"indented\">", "</div></details>"),
+            ("<aside class=\"callout\"><div></div><div>", "</div></aside>"),
+            ("<ul class=\"to-do-list\"><li>", "</li></ul>"),
+        ] {
+            let p = page(&format!("{}<p>Innermost</p>{}<p>After</p>", open.repeat(300), close.repeat(300)));
+            let s = wikicraft_doc_model::text::plain_text(&p.doc);
+            assert!(s.contains("Innermost") && s.contains("After"), "{open} {s}");
+        }
+    }
+
+    #[test]
     fn checkbox_properties_have_a_value() {
         let row = |state: &str| {
             format!(

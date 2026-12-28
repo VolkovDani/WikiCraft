@@ -146,8 +146,16 @@ pub fn link_targets(src: &str) -> Vec<String> {
     links.into_iter().filter_map(|a| a.attr("href")).map(String::from).collect()
 }
 
-/// Converts one HTML file.
+/// Converts one HTML file. Up to 200 elements within each other are too much for the converter on
+/// the 2 MB stack of a worker thread, and an overflow would end the server.
 pub fn convert(src: &str) -> HtmlPage {
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().stack_size(32 << 20).spawn_scoped(scope, || convert_file(src));
+        thread.expect("a thread for the conversion").join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+fn convert_file(src: &str) -> HtmlPage {
     let root = parse(src);
     let lname = |e: &Element, n: &str| e.name.eq_ignore_ascii_case(n);
     let main_content = find(&root, &|e| e.attr("id") == Some("main-content"));
@@ -240,6 +248,15 @@ mod tests {
         }
         for unwanted in ["Menu", "Copyright", "color: red", "document.write", "\"level\":1"] {
             assert!(!s.contains(unwanted), "{unwanted} kept: {s}");
+        }
+    }
+
+    #[test]
+    fn deeply_nested_elements() {
+        for (open, close) in [("<div>", "</div>"), ("<b>", "</b>"), ("<blockquote>", "</blockquote>"), ("<ul><li>", "</li></ul>")] {
+            let p = convert(&format!("<html><body>{}<p>Innermost</p>{}<p>After</p></body></html>", open.repeat(300), close.repeat(300)));
+            let s = wikicraft_doc_model::text::plain_text(&p.doc);
+            assert!(s.contains("Innermost") && s.contains("After"), "{open} {s}");
         }
     }
 
