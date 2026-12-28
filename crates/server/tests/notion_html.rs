@@ -251,3 +251,39 @@ async fn rows_of_one_title_get_their_own_properties() {
     }
     assert_eq!(seen, states.len());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn relations_lead_to_their_pages() {
+    let app = common::spawn().await;
+    let owner = app.setup().await;
+    app.post(&owner, "/spaces", json!({"key": "NREL", "name": "Relations"})).await;
+    let (tasks, projects) = ("a".repeat(32), "b".repeat(32));
+    let (paint, plant, apollo) = ("c".repeat(32), "d".repeat(32), "e".repeat(32));
+    let relation = |href: &str| {
+        format!(
+            "<tr class=\"property-row property-row-relation\"><th>Project</th><td><a href=\"{href}\"><span class=\"icon\"></span>Moon base</a></td></tr>\
+             <tr class=\"property-row property-row-select\"><th>Status</th><td><span class=\"selected-value\">Open</span></td></tr>"
+        )
+    };
+    let from_page = relation(&format!("../Projects/Moon%20base%20{apollo}.html"));
+    let res = upload(
+        &app,
+        &owner,
+        "NREL",
+        zip(&[
+            (&format!("Team/Tasks {tasks}.csv"), format!("Name,Project,Status\nPaint,Moon base (Team/Projects/Moon%20base%20{apollo}.html),Open\n").as_bytes()),
+            (&format!("Team/Tasks/Paint {paint}.html"), page("Paint", &from_page, "<p>Blue</p>", "").as_bytes()),
+            // a row that Notion leaves out of the CSV file
+            (&format!("Team/Tasks/Plant {plant}.html"), page("Plant", &from_page, "<p>Green</p>", "").as_bytes()),
+            (&format!("Team/Projects {projects}.csv"), b"Name,Status\nMoon base,Active\n"),
+            (&format!("Team/Projects/Moon base {apollo}.html"), page("Moon base", "", "<p>Far away</p>", "").as_bytes()),
+        ]),
+    )
+    .await;
+    let ids = pages(&app, &owner, "NREL").await;
+    for title in ["Paint", "Plant"] {
+        let (_, p) = app.get(&owner, &format!("/pages/{}/properties", ids[title])).await;
+        let project = p["properties"].as_array().unwrap().iter().find(|q| q["key"] == "Project").unwrap_or_else(|| panic!("{title}: {p} {res}")).clone();
+        assert_eq!((&project["type"], &project["value"]), (&json!("page"), &json!(ids["Moon base"])), "{title}: {p}");
+    }
+}

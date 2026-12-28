@@ -48,11 +48,18 @@ pub fn property_lines(src: &str) -> String {
     let mut rows = Vec::new();
     find_all(page, &|e| has_class(e, "property-row"), &mut rows);
     let mut out = format!("# {title}\n\n");
-    for row in rows.into_iter().map(rewritten) {
+    for row in rows {
+        let relation = has_class(row, "property-row-relation");
+        let row = rewritten(row);
         let (Some(key), Some(cell)) = (row.child("th"), row.child("td")) else { continue };
         let mut values = Vec::new();
         find_all(cell, &|e| has_class(e, "selected-value") || has_class(e, "user") || e.name == "a", &mut values);
-        let value = if values.is_empty() { text_of(cell) } else { values.into_iter().map(text_of).collect::<Vec<_>>().join(", ") };
+        // the pages of a relation with their files, as in the CSV file
+        let text = |e: &Element| match e.attr("href").filter(|_| relation) {
+            Some(href) => format!("{} ({href})", text_of(e)),
+            None => text_of(e),
+        };
+        let value = if values.is_empty() { text_of(cell) } else { values.into_iter().map(text).collect::<Vec<_>>().join(", ") };
         if !value.is_empty() {
             out.push_str(&format!("{}: {value}\n", text_of(key)));
         }

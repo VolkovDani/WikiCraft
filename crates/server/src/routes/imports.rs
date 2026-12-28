@@ -987,7 +987,7 @@ fn related_pages(value: &str) -> Option<Vec<(&str, &str)>> {
     let is_page = |href: &str| {
         let path = href.split('?').next().unwrap_or(href);
         let at_notion = ["https://www.notion.so/", "https://notion.so/", "https://app.notion.com/"].iter().any(|site| path.starts_with(site));
-        let name = if at_notion { Some(path) } else { path.strip_suffix(".md") };
+        let name = if at_notion { Some(path) } else { path.strip_suffix(".md").or_else(|| path.strip_suffix(".html")) };
         name.and_then(|n| n.len().checked_sub(32).and_then(|at| n.get(at..))).is_some_and(|id| id.chars().all(|c| c.is_ascii_hexdigit()))
     };
     let value = value.trim();
