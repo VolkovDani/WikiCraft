@@ -91,6 +91,8 @@ export interface Me {
   /** the signed-in person's own time zone (profile) */
   timeZone?: string | null
   pageOpenMode?: PageOpenMode | null
+  /** whether a click on a title in the page tree also expands its child pages (profile) */
+  treeExpandOnOpen?: boolean
   /** the signed-in person's interface language (profile); null = the workspace default */
   language?: string | null
   /** the workspace requires two-factor authentication and it isn't set up yet */

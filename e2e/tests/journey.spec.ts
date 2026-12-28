@@ -429,6 +429,65 @@ test('a table wider than the page has a scrollbar that stays in view', async ({ 
   await ctx.close()
 })
 
+test('opening a page from the tree expands its child pages, unless the profile says no', async ({ browser }) => {
+  const ctx = await browser.newContext({ storageState: ownerState })
+  const page = await ctx.newPage()
+  const add = async (title: string, parentId: string | null, kind = 'page') => {
+    const r = await ctx.request.post('/api/pages', { headers: { 'x-wikicraft': '1' }, data: { spaceKey: 'PRODUCT', title, parentId, kind } })
+    expect(r.status()).toBe(201)
+    return (await r.json()).id as string
+  }
+  const top = await add('Tree top', null)
+  const middle = await add('Tree middle', top)
+  const leaf = await add('Tree leaf', middle)
+  const folder = await add('Tree folder', null, 'folder')
+  await add('Tree filed', folder)
+  const row = (title: string) => page.locator('.tree-row').filter({ hasText: title })
+  const openTitle = async (title: string) => {
+    await row(title).locator('.title').click()
+    await expect(row(title)).toHaveClass(/active/)
+  }
+
+  // as it always was: a click on the title shows the child pages
+  await page.goto('/spaces/PRODUCT')
+  await openTitle('Tree top')
+  await expect(row('Tree middle')).toBeVisible()
+
+  await page.goto('/settings')
+  const setting = page.getByLabel('Expand child pages when I open a page from the page tree')
+  await expect(setting).toBeChecked()
+  await setting.click()
+  await expect(setting).not.toBeChecked()
+
+  // only the arrow shows and hides them, for folders too
+  await page.goto('/spaces/PRODUCT')
+  await openTitle('Tree top')
+  await expect(row('Tree middle')).toHaveCount(0)
+  await openTitle('Tree folder')
+  await expect(row('Tree filed')).toHaveCount(0)
+  await row('Tree top').locator('.caret').click()
+  await expect(row('Tree middle')).toBeVisible()
+  await expect(row('Tree folder')).toHaveClass(/active/)
+  await openTitle('Tree top')
+  await expect(row('Tree middle')).toBeVisible()
+
+  // the parents of a page are open because of it, and stay so on the way up and elsewhere
+  await page.goto(`/pages/${leaf}`)
+  await expect(row('Tree leaf')).toBeVisible()
+  await openTitle('Tree middle')
+  await expect(row('Tree leaf')).toBeVisible()
+  await openTitle('Tree top')
+  await expect(row('Tree leaf')).toBeVisible()
+  await openTitle('Tree folder')
+  await expect(row('Tree leaf')).toBeVisible()
+
+  await page.goto('/settings')
+  await setting.click()
+  await expect(setting).toBeChecked()
+  for (const id of [leaf, middle, top, folder]) await ctx.request.delete(`/api/pages/${id}`, { headers: { 'x-wikicraft': '1' } })
+  await ctx.close()
+})
+
 test('whiteboards open directly from Create and the page tree', async ({ browser }) => {
   const ctx = await browser.newContext({ storageState: ownerState })
   const page = await ctx.newPage()

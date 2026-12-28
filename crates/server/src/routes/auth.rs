@@ -174,11 +174,13 @@ pub async fn me(
         None => None,
     };
     // profile preferences win over the workspace's defaults
-    let (time_zone, language, page_open_mode): (Option<String>, Option<String>, Option<String>) = match &user {
-        Some(u) => {
-            sqlx::query_as("SELECT timezone, language, page_open_mode FROM users WHERE id = $1").bind(u.id).fetch_optional(&state.db).await?.unwrap_or_default()
-        }
-        None => (None, None, None),
+    let (time_zone, language, page_open_mode, tree_expand_on_open): (Option<String>, Option<String>, Option<String>, Option<bool>) = match &user {
+        Some(u) => sqlx::query_as("SELECT timezone, language, page_open_mode, tree_expand_on_open FROM users WHERE id = $1")
+            .bind(u.id)
+            .fetch_optional(&state.db)
+            .await?
+            .unwrap_or_default(),
+        None => (None, None, None, None),
     };
     Ok(Json(json!({
         "user": user,
@@ -186,6 +188,7 @@ pub async fn me(
         "timeZone": time_zone,
         "language": language,
         "pageOpenMode": page_open_mode,
+        "treeExpandOnOpen": tree_expand_on_open.unwrap_or(true),
         // the workspace requires two-factor authentication and this person hasn't set it up
         "mustSetUpTwoFactor": enroll.is_some(),
     })))

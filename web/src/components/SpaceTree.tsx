@@ -6,7 +6,7 @@ import { useCurrentPageId } from '../pagePath'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { ChevronRight, ChevronDown, FileText, Folder, FolderPlus, Plus, Lock, Link2, ExternalLink, Presentation } from 'lucide-react'
 import { api, can, type Space, type TreeNode } from '../api'
-import { useToast } from '../ui'
+import { useMe, useToast } from '../ui'
 
 interface TreeData {
   spaceId: string
@@ -77,6 +77,7 @@ export default function SpaceTree({ space, open, setOpen }: Props) {
   const nav = useNavigate()
   const toast = useToast()
   const active = useCurrentPageId()
+  const expandOnOpen = useMe().data?.treeExpandOnOpen ?? true
   const tree = useQuery({ queryKey: ['tree', space.key], queryFn: () => api.get<TreeData>(`/spaces/${space.key}/tree`) })
   const [drag, setDrag] = useState<string | null>(null)
   const [drop, setDrop] = useState<{ id: string; pos: DropPos } | null>(null)
@@ -154,7 +155,10 @@ export default function SpaceTree({ space, open, setOpen }: Props) {
                 window.open(n.url, '_blank', 'noopener,noreferrer')
                 return
               }
-              if (kids?.length && !open[n.id]) setOpen((o) => ({ ...o, [n.id]: true }))
+              if (!expandOnOpen) {
+                // the tree stays as it is: what is only open because of the active page is kept
+                setOpen((o) => ({ ...expanded, ...o }))
+              } else if (kids?.length && !open[n.id]) setOpen((o) => ({ ...o, [n.id]: true }))
               nav(`/pages/${n.id}`, { state: { treeSpaceKey: space.key } })
             }}
             draggable={canEdit && n.id !== tree.data?.homePageId}
