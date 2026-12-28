@@ -2504,6 +2504,66 @@ test('properties are changed in the cells of a report, and pages added below it'
   await reader.close()
 })
 
+test('the page of a row or card opens beside the report', async ({ browser }) => {
+  const ctx = await browser.newContext({ storageState: ownerState })
+  const page = await ctx.newPage()
+  const headers = { 'x-wikicraft': '1' }
+  const create = async (title: string, markdown: string, parentId?: string) => {
+    const r = await ctx.request.post('/api/pages', { headers, data: { spaceKey: 'PRODUCT', title, markdown, parentId } })
+    expect(r.status()).toBe(201)
+    return (await r.json()).id as string
+  }
+  const parent = await create('Preview tasks', 'x')
+  let two = ''
+  for (const title of ['Preview one', 'Preview two']) {
+    const id = two = await create(title, `Text of ${title}`, parent)
+    await ctx.request.put(`/api/pages/${id}/properties`, { headers, data: { properties: [{ key: 'Stage', type: 'text', value: 'Early' }] } })
+  }
+  const report = { type: 'macro', attrs: { name: 'detailssummary', params: { parent: '@self', headings: 'Stage', sortBy: 'Title', views: JSON.stringify([{ name: 'Table', headings: 'Stage' }, { name: 'Board', group: 'Stage' }]) } } }
+  await ctx.request.put(`/api/pages/${parent}/content`, { headers, data: { content: { type: 'doc', content: [report, { type: 'paragraph' }] } } })
+  await page.goto(`/pages/${parent}`)
+  const preview = page.locator('.page-preview')
+  const row = (title: string) => page.locator('tr.table-row', { hasText: title })
+  const open = async (title: string) => {
+    await row(title).locator('.cell-title').hover()
+    await page.getByRole('button', { name: `Open “${title}” beside this page` }).click()
+    await expect(preview.getByRole('heading', { name: title })).toBeVisible()
+    await expect(preview).toContainText(`Text of ${title}`)
+  }
+  await open('Preview one')
+  // the report stays usable: the next row takes the place of this one
+  await open('Preview two')
+  await expect(preview).toHaveCount(1)
+  // a property changed here is changed in the table
+  await preview.getByRole('button', { name: 'Stage' }).click()
+  await preview.locator('.page-props').getByRole('textbox').last().fill('Late')
+  // Escape is for the input first
+  await page.keyboard.press('Escape')
+  await expect(preview).toContainText('Early')
+  await preview.getByRole('button', { name: 'Stage' }).click()
+  await preview.locator('.page-props').getByRole('textbox').last().fill('Late')
+  // meanwhile somebody else changes the page: both changes stay
+  await ctx.request.put(`/api/pages/${two}/properties`, { headers, data: { properties: [{ key: 'Stage', type: 'text', value: 'Early' }, { key: 'Reviewer', type: 'text', value: 'Dee' }] } })
+  await preview.getByRole('button', { name: 'Save' }).click()
+  await expect(row('Preview two')).toContainText('Late')
+  await expect(preview).toContainText('Dee')
+  // a dialog above takes Escape first
+  await page.keyboard.press('ControlOrMeta+k')
+  await page.keyboard.press('Escape')
+  await expect(preview).toBeVisible()
+  await expect(row('Preview one')).toContainText('Early')
+  await page.keyboard.press('Escape')
+  await expect(preview).toHaveCount(0)
+  // a card of a board, and from there to the page itself
+  await page.getByRole('tab', { name: 'Board' }).click()
+  await page.locator('.props-board-card', { hasText: 'Preview one' }).hover()
+  await page.getByRole('button', { name: 'Open “Preview one” beside this page' }).click()
+  await preview.getByRole('link', { name: 'Open page' }).click()
+  await expect(preview).toHaveCount(0)
+  await expect(page.locator('.page-title')).toHaveValue('Preview one')
+  await ctx.close()
+})
+
 test('a table can be grouped by a property, with a section for each value that folds', async ({ browser }) => {
   const ctx = await browser.newContext({ storageState: ownerState })
   const headers = { 'x-wikicraft': '1' }
