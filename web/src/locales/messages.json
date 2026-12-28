@@ -725,6 +725,7 @@
  "Excerpt only",
  "exe, bat, cmd, msi",
  "Expand",
+ "Expand child pages when I open a page from the page tree",
  "expired",
  "expires {date}",
  "Expires in 1 day",

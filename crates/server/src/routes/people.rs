@@ -180,6 +180,8 @@ pub struct ProfileUpdate {
     /// interface language (one of `branding::LANGUAGES`); "" = the workspace's default
     language: Option<String>,
     page_open_mode: Option<String>,
+    /// whether opening a page from the page tree also expands its child pages
+    tree_expand_on_open: Option<bool>,
 }
 
 /// A field of the profile: trimmed, empty = cleared, at most `max` characters.
@@ -224,6 +226,9 @@ pub async fn update_mine(State(state): State<AppState>, CurrentUser(user): Curre
         if let Some(v) = value {
             sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE users SET {column} = $2 WHERE id = $1"))).bind(user.id).bind(v).execute(&state.db).await?;
         }
+    }
+    if let Some(expand) = req.tree_expand_on_open {
+        sqlx::query("UPDATE users SET tree_expand_on_open = $2 WHERE id = $1").bind(user.id).bind(expand).execute(&state.db).await?;
     }
     profile(State(state), CurrentUser(user.clone()), Path(user.id)).await
 }

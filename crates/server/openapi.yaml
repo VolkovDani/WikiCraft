@@ -1252,6 +1252,9 @@ paths:
                     - string
                     - 'null'
                     description: interface language (null = the workspace default, else the browser's)
+                  treeExpandOnOpen:
+                    type: boolean
+                    description: whether opening a page from the page tree also expands its child pages
         4XX:
           description: Error
           content:
@@ -1982,6 +1985,9 @@ paths:
                   type: string
                   description: 'interface language: en, de, fr, es, pt, it, nl, pl, ja, zh, ko, ar, he; "" = the workspace
                     default'
+                treeExpandOnOpen:
+                  type: boolean
+                  description: whether opening a page from the page tree also expands its child pages
       responses:
         '200':
           description: OK

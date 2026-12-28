@@ -785,6 +785,7 @@
  "Excerpt only": "Nur den Auszug",
  "exe, bat, cmd, msi": "exe, bat, cmd, msi",
  "Expand": "Aufklappen",
+ "Expand child pages when I open a page from the page tree": "Unterseiten aufklappen, wenn ich eine Seite im Seitenbaum öffne",
  "expired": "abgelaufen",
  "expires {date}": "gültig bis {date}",
  "Expires in 1 day": "Läuft in 1 Tag ab",

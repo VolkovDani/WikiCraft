@@ -41,6 +41,14 @@ function Appearance() {
       toast(e instanceof Error ? e.message : tr('Failed'))
     }
   }
+  const setTreeExpand = async (treeExpandOnOpen: boolean) => {
+    try {
+      await api.put('/me/profile', { treeExpandOnOpen })
+      await qc.invalidateQueries({ queryKey: ['me'] })
+    } catch (e) {
+      toast(e instanceof Error ? e.message : tr('Failed'))
+    }
+  }
   const [theme, setTheme] = useState(() => {
     try {
       return localStorage.getItem('wc-theme') ?? ''
@@ -81,6 +89,14 @@ function Appearance() {
             <option value="read">{tr('Reading mode')}</option>
             <option value="edit">{tr('Editing mode')}</option>
           </select>
+        </div>
+      )}
+      {me.data?.user && (
+        <div className="field">
+          <label className="row">
+            <input type="checkbox" checked={me.data.treeExpandOnOpen ?? true} onChange={(e) => setTreeExpand(e.target.checked)} />
+            {tr('Expand child pages when I open a page from the page tree')}
+          </label>
         </div>
       )}
       <div className="field" style={{ marginBottom: 0 }}>

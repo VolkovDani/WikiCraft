@@ -1858,6 +1858,22 @@ async fn interface_language() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn tree_expand_on_open() {
+    let app = common::spawn().await;
+    let owner = app.setup().await;
+    let (member, _) = app.user(&owner, "tia@acme.test", "member").await;
+    assert_eq!(app.get(&member, "/me").await.1["treeExpandOnOpen"], true, "as before");
+    assert_eq!(app.put(&member, "/me/profile", json!({"treeExpandOnOpen": false})).await.0, 200);
+    assert_eq!(app.get(&member, "/me").await.1["treeExpandOnOpen"], false);
+    assert_eq!(app.get(&owner, "/me").await.1["treeExpandOnOpen"], true, "per person");
+    // other fields of the profile leave it as it is
+    assert_eq!(app.put(&member, "/me/profile", json!({"location": "Bern"})).await.0, 200);
+    assert_eq!(app.get(&member, "/me").await.1["treeExpandOnOpen"], false);
+    assert_eq!(app.put(&member, "/me/profile", json!({"treeExpandOnOpen": true})).await.0, 200);
+    assert_eq!(app.get(&member, "/me").await.1["treeExpandOnOpen"], true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn page_open_mode() {
     let app = common::spawn().await;
     let owner = app.setup().await;
