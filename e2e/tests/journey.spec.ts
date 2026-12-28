@@ -2269,6 +2269,50 @@ test('a column added to a board while its pages load keeps the other columns', a
   await ctx.close()
 })
 
+test('a report view with another filter does not show the pages of the view before it', async ({ browser }) => {
+  const ctx = await browser.newContext({ storageState: ownerState })
+  const headers = { 'x-wikicraft': '1' }
+  const create = async (title: string, parentId?: string) => {
+    const r = await ctx.request.post('/api/pages', { headers, data: { spaceKey: 'PRODUCT', title, parentId, markdown: title } })
+    expect(r.status()).toBe(201)
+    return (await r.json()).id as string
+  }
+  const parent = await create('Slow views')
+  for (const [title, phase] of [['Third step', 'Done'], ['Fourth step', 'Open']]) {
+    const id = await create(title, parent)
+    await ctx.request.put(`/api/pages/${id}/properties`, { headers, data: { properties: [{ key: 'Phase', type: 'select', value: phase }] } })
+  }
+  const views = JSON.stringify([
+    { name: 'Unfinished', where: 'Phase != Done' },
+    { name: 'By phase', group: 'Phase', groupValues: 'Open, Done' },
+    { name: 'All', headings: 'Phase' },
+  ])
+  await ctx.request.put(`/api/pages/${parent}/content`, { headers, data: { content: { type: 'doc', content: [{ type: 'macro', attrs: { name: 'detailssummary', params: { parent: '@self', views } } }] } } })
+
+  const page = await ctx.newPage()
+  // the pages of the views without a filter take long to arrive
+  let answer = () => {}
+  const held = new Promise<void>((resolve) => { answer = resolve })
+  await page.route((url) => url.pathname === '/api/reports/properties' && !url.searchParams.has('where'), async (route) => { await held; await route.continue() })
+  await page.goto(`/pages/${parent}`)
+  const report = page.locator('[data-macro="detailssummary"]')
+  await expect(report.locator('tbody tr')).toHaveCount(1)
+  await report.getByRole('tab', { name: 'By phase' }).click()
+  await expect(report.locator('.spinner')).toBeVisible()
+  await expect(report.getByRole('region')).toHaveCount(0)
+  answer()
+  await expect(report.getByRole('region', { name: 'Done' })).toContainText('Third step')
+  await expect(report.locator('.spinner')).toHaveCount(0)
+  // a view with the same filter has its pages at once, and so has one that was open before
+  await page.route('**/api/reports/properties?*', () => {})
+  await report.getByRole('tab', { name: 'All' }).click()
+  await expect(report.locator('tbody tr')).toHaveCount(2)
+  await report.getByRole('tab', { name: 'Unfinished' }).click()
+  await expect(report.locator('tbody tr')).toHaveCount(1)
+  await page.unrouteAll({ behavior: 'ignoreErrors' })
+  await ctx.close()
+})
+
 test('properties report: cards only move for people who may edit the page, and an imported query can be changed', async ({ browser }) => {
   const ctx = await browser.newContext({ storageState: ownerState, baseURL: test.info().project.use.baseURL })
   const headers = { 'X-Wikicraft': '1' }
