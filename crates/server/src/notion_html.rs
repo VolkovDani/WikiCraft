@@ -6,7 +6,7 @@
 use wikicraft_confluence::dom::{Dom, Element};
 use wikicraft_doc_model::Node;
 
-use crate::html_import::{convert_content, find, find_all, has_class, text_of};
+use crate::html_import::{convert_content, find, has_class, text_of};
 
 /// A comment on a page. The export has only the name of its author, and the time as text in the
 /// time zone of whoever exported.
@@ -31,6 +31,13 @@ pub fn article(root: &Element) -> Option<&Element> {
     find(root, &|e| e.name.eq_ignore_ascii_case("article") && has_class(e, "page") && has(e, "page-title") && has(e, "page-body"))
 }
 
+/// Those of the elements in `el` that are not within another one of them.
+fn outermost<'a>(el: &'a Element, pred: &dyn Fn(&Element) -> bool, out: &mut Vec<&'a Element>) {
+    for c in el.elements() {
+        if pred(c) { out.push(c) } else { outermost(c, pred, out) }
+    }
+}
+
 /// The page's text: its description, its body and the files in its properties (the other
 /// properties come from the CSV file of the database).
 pub fn content(article: &Element) -> Element {
@@ -42,7 +49,7 @@ pub fn content(article: &Element) -> Element {
         children.extend(rewritten(body).children);
     }
     let mut files = Vec::new();
-    find_all(article, &|e| has_class(e, "property-row-file"), &mut files);
+    outermost(article, &|e| has_class(e, "property-row-file"), &mut files);
     for row in files {
         children.extend(links_in_lines(row));
     }
@@ -60,14 +67,15 @@ pub fn is_database(article: &Element) -> bool {
 pub fn property_lines(page: &Element) -> String {
     let title = find(page, &|e| has_class(e, "page-title")).map(text_of).unwrap_or_default();
     let mut rows = Vec::new();
-    find_all(page, &|e| has_class(e, "property-row"), &mut rows);
+    outermost(page, &|e| has_class(e, "property-row"), &mut rows);
     let mut out = format!("# {title}\n\n");
     for row in rows {
         let relation = has_class(row, "property-row-relation");
-        let row = rewritten(row);
+        let mut row = rewritten(row);
+        without_at_signs(&mut row);
         let (Some(key), Some(cell)) = (row.child("th"), row.child("td")) else { continue };
         let mut values = Vec::new();
-        find_all(cell, &|e| has_class(e, "selected-value") || has_class(e, "user") || e.name == "a", &mut values);
+        outermost(cell, &|e| has_class(e, "selected-value") || has_class(e, "user") || e.name == "a", &mut values);
         // a text can have links in it: it is no list of values then
         let letters = |s: String| s.chars().filter(|c| !c.is_whitespace() && *c != ',').collect::<String>();
         let is_list = relation || values.iter().map(|e| letters(text_of(e))).collect::<String>() == letters(text_of(cell));
@@ -150,12 +158,28 @@ fn without_files(el: &Element, files: &mut Vec<Dom>) -> Element {
     Element { name: el.name.clone(), attrs: el.attrs.clone(), children }
 }
 
-/// The links and pictures in `el`, each in a paragraph of its own.
+/// Some exports have an `@` before their dates, which the CSV file does not: `<time>@May 13, 2026</time>`.
+fn without_at_signs(el: &mut Element) {
+    for c in &mut el.children {
+        let Dom::Element(e) = c else { continue };
+        if e.name == "time"
+            && let Some(Dom::Text(t)) = e.children.first_mut()
+            && let Some(date) = t.trim_start().strip_prefix('@')
+        {
+            *t = date.to_string();
+        }
+        without_at_signs(e);
+    }
+}
+
+/// The links, pictures and toggles in `el`: links and pictures each in a paragraph of its own.
 fn links_in_lines(el: &Element) -> Vec<Dom> {
     fn collect(el: &Element, out: &mut Vec<Dom>) {
         for e in el.elements() {
             if e.name == "img" || (e.name == "a" && !text_of(e).is_empty()) {
                 out.push(Dom::Element(element("p", &[], vec![Dom::Element(e.clone())])));
+            } else if e.name == "ac:adf-node" && e.attr("type") == Some("expand") {
+                out.push(Dom::Element(e.clone()));
             } else {
                 collect(e, out);
             }
@@ -182,13 +206,18 @@ fn is_empty_link(el: &Element) -> bool {
 
 /// A copy with Notion's blocks as the elements the converter knows.
 fn rewritten(el: &Element) -> Element {
+    Element { name: el.name.clone(), attrs: el.attrs.clone(), children: rewritten_children(el, None) }
+}
+
+/// The rewritten children of `el` but for the elements named `without`.
+fn rewritten_children(el: &Element, without: Option<&str>) -> Vec<Dom> {
     let mut children: Vec<Dom> = Vec::new();
     for c in &el.children {
         let Dom::Element(c) = c else {
             children.push(c.clone());
             continue;
         };
-        if is_icon(c) || is_empty_link(c) {
+        if is_icon(c) || is_empty_link(c) || without == Some(c.name.as_str()) {
             continue;
         }
         if c.name == "aside" && has_class(c, "callout") {
@@ -204,7 +233,7 @@ fn rewritten(el: &Element) -> Element {
             children.push(Dom::Element(rewritten(c)));
         }
     }
-    Element { name: el.name.clone(), attrs: el.attrs.clone(), children }
+    children
 }
 
 /// Notion writes every item as a list of its own: they join the list right before them.
@@ -216,6 +245,7 @@ fn append_list(before: &mut Vec<Dom>, list: Element) {
         && previous.attr("class") == list.attr("class")
     {
         previous.children.extend(list.children);
+        before.truncate(at);
     } else {
         before.push(Dom::Element(list));
     }
@@ -268,12 +298,29 @@ fn callout(el: &Element) -> Element {
     adf("panel", ("panel-type", kind), content)
 }
 
-/// A toggle, or a heading that folds. Its title is text only: links in it go below.
+/// The text of a toggle's title without the toggles in it, which have titles of their own.
+fn title(summary: &Element) -> String {
+    fn collect(el: &Element, out: &mut String) {
+        for c in &el.children {
+            match c {
+                Dom::Text(t) => out.push_str(t),
+                Dom::Element(e) if e.name != "details" => collect(e, out),
+                _ => out.push(' '),
+            }
+        }
+    }
+    let mut out = String::new();
+    collect(summary, &mut out);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A toggle, or a heading that folds. Its title is text only: links and toggles in it go below.
 fn toggle(el: &Element) -> Element {
     let summary = el.child("summary");
     let mut content = summary.map(links_in_lines).unwrap_or_default();
-    content.extend(rewritten(el).children.into_iter().filter(|c| !matches!(c, Dom::Element(e) if e.name == "summary")));
-    adf("expand", ("title", &summary.map(text_of).unwrap_or_default()), content)
+    // without the title, which is rewritten above: twice at every level would take exponential time
+    content.extend(rewritten_children(el, Some("summary")));
+    adf("expand", ("title", &summary.map(title).unwrap_or_default()), content)
 }
 
 /// An item of a to-do list, with what is indented below it.
@@ -287,6 +334,7 @@ fn task(li: &Element) -> Element {
 
 #[cfg(test)]
 mod tests {
+    use super::{Dom, append_list, element};
     use crate::html_import::{HtmlPage, convert};
 
     fn page(body: &str) -> HtmlPage {
@@ -357,6 +405,74 @@ mod tests {
             let p = page(&format!("{}<p>Innermost</p>{}<p>After</p>", open.repeat(300), close.repeat(300)));
             let s = wikicraft_doc_model::text::plain_text(&p.doc);
             assert!(s.contains("Innermost") && s.contains("After"), "{open} {s}");
+        }
+    }
+
+    #[test]
+    fn toggles_nested_in_their_titles() {
+        // each level is rewritten once: twice would be 2^90 times the innermost one
+        for levels in [2, 10, 90] {
+            let (open, close) = ("<details><summary>a".repeat(levels), "</summary></details>".repeat(levels));
+            let p = page(&format!("{open}<a href=\"T/plan.docx\">Innermost</a>{close}<p>After</p>"));
+            let s = wikicraft_doc_model::text::plain_text(&p.doc);
+            assert!(s.contains("Innermost") && s.contains("After"), "{levels} {s}");
+            // the converter keeps only the text of what is nested deeper
+            let links = p.doc.to_json().to_string().matches("T/plan.docx").count();
+            assert_eq!(links, usize::from(levels < 90), "{levels}");
+        }
+    }
+
+    #[test]
+    fn nested_titles_and_file_rows_come_once() {
+        let p = page("<details><summary>Outer <details><summary>Inner</summary><p>Hidden</p></details></summary><p>Below</p></details>");
+        let texts: Vec<String> =
+            p.doc.content[0].content.iter().map(|n| wikicraft_doc_model::text::plain_text(n).split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+        assert_eq!(texts, ["Outer", "Inner Hidden Below"]);
+        let row = "<table><tbody><tr class=\"property-row property-row-file\"><td>";
+        let rows = format!("{}<a href=\"T/plan.docx\">Plan</a>{}", row.repeat(20), "</td></tr></tbody></table>".repeat(20));
+        let p = convert(&format!(
+            "<html><body><article class=\"page sans\"><header><h1 class=\"page-title\">Row</h1>{rows}</header><div class=\"page-body\"></div></article></body></html>"
+        ));
+        let s = p.doc.to_json().to_string();
+        assert_eq!(s.matches("T/plan.docx").count(), 1, "{s}");
+    }
+
+    #[test]
+    fn callouts_in_titles_and_values_in_values_come_once() {
+        let p = page(&format!("<details><summary>See {}</summary><p>Below</p></details>", callout("blue_background", "💡")));
+        let s = p.doc.to_json().to_string();
+        assert_eq!(s.matches("Read").count(), 1, "{s}");
+        let value = format!("{}Red{}", "<span class=\"selected-value\">".repeat(3), "</span>".repeat(3));
+        let html = format!(
+            "<html><body><article class=\"page sans\"><h1 class=\"page-title\">Row</h1><table><tbody><tr class=\"property-row property-row-relation\"><th>Tags</th>\
+             <td>{value}</td></tr></tbody></table><div class=\"page-body\"></div></article></body></html>"
+        );
+        assert_eq!(convert(&html).properties, "# Row\n\nTags: Red\n");
+    }
+
+    #[test]
+    fn blanks_between_lists_are_read_once() {
+        let mut before = vec![Dom::Element(element("ul", &[], vec![])), Dom::Text(" ".into())];
+        append_list(&mut before, element("ul", &[], vec![Dom::Text("a".into())]));
+        assert!(matches!(&before[..], [Dom::Element(l)] if l.children.len() == 1), "{before:?}");
+    }
+
+    #[test]
+    fn dates_in_properties_have_no_at_sign() {
+        let row = |time: &str| {
+            let html = format!(
+                "<html><body><article class=\"page sans\"><header><h1 class=\"page-title\">Row</h1><table class=\"properties\"><tbody>\
+                 <tr class=\"property-row property-row-date\"><th>Due</th><td>{time}</td></tr></tbody></table></header><div class=\"page-body\"></div></article></body></html>"
+            );
+            convert(&html).properties
+        };
+        for (time, value) in [
+            ("<time>@May 13, 2026</time>", "May 13, 2026"),
+            ("<time>May 13, 2026</time>", "May 13, 2026"),
+            ("<time>@May 13, 2026 → May 15, 2026</time>", "May 13, 2026 → May 15, 2026"),
+            ("@office <time>@May 13, 2026</time>", "@office May 13, 2026"),
+        ] {
+            assert_eq!(row(time), format!("# Row\n\nDue: {value}\n"), "{time}");
         }
     }
 

@@ -391,6 +391,28 @@ async fn checkboxes_of_rows_that_the_csv_file_leaves_out() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn dates_of_rows_that_the_csv_file_leaves_out() {
+    let app = common::spawn().await;
+    let owner = app.setup().await;
+    app.post(&owner, "/spaces", json!({"key": "DATES", "name": "Dates"})).await;
+    let row = |title: &str, date: &str| {
+        let properties = format!("<tr class=\"property-row property-row-date\"><th>Due</th><td><time>@{date}</time></td></tr>");
+        page(title, &properties, "<p>Text</p>", "")
+    };
+    let data = zip(&[
+        (&format!("Bills {}.csv", "a".repeat(32)), b"Name,Due\nWater,\"May 13, 2026\"\n"),
+        (&format!("Bills/Water {}.html", "b".repeat(32)), row("Water", "May 13, 2026").as_bytes()),
+        (&format!("Bills/Power {}.html", "c".repeat(32)), row("Power", "June 2, 2026").as_bytes()),
+    ]);
+    upload(&app, &owner, "DATES", data).await;
+    let ids = pages(&app, &owner, "DATES").await;
+    for (title, value) in [("Water", "2026-05-13"), ("Power", "2026-06-02")] {
+        let (_, p) = app.get(&owner, &format!("/pages/{}/properties", ids[title])).await;
+        assert_eq!((&p["properties"][0]["type"], &p["properties"][0]["value"]), (&json!("date"), &json!(value)), "{title}: {p}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn rows_keep_their_text_and_lead_to_their_database() {
     let app = common::spawn().await;
     let owner = app.setup().await;
