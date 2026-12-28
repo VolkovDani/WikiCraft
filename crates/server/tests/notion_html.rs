@@ -164,6 +164,39 @@ async fn files_of_a_database_row_are_attached_to_its_page() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn cover_pictures_are_kept() {
+    let app = common::spawn().await;
+    let owner = app.setup().await;
+    app.post(&owner, "/spaces", json!({"key": "COVER", "name": "Covers"})).await;
+    let with_cover = |title: &str, src: &str| {
+        page(title, "", "<p>Text</p>", "")
+            .replace("<header>", &format!("<header><img class=\"page-cover-image\" src=\"{src}\" style=\"object-position:center 70%\"/>"))
+    };
+    let own = with_cover("Own", "Own/hills%20big.png");
+    let gallery = with_cover("Gallery", "https://notion.example/images/page-cover/sample.jpg");
+    let unusable = with_cover("Unusable", "javascript:alert(1)");
+    let data = zip(&[
+        ("Own.html", own.as_bytes()),
+        ("Own/hills big.png", b"\x89PNG\r\n\x1a\ncover"),
+        ("Gallery.html", gallery.as_bytes()),
+        ("Unusable.html", unusable.as_bytes()),
+    ]);
+    let res = upload(&app, &owner, "COVER", data).await;
+    assert_eq!(res["attachments"], 1, "{res}");
+    let ids = pages(&app, &owner, "COVER").await;
+    let mut covers = Vec::new();
+    for title in ["Own", "Gallery", "Unusable"] {
+        let (_, p) = app.get(&owner, &format!("/pages/{}", ids[title])).await;
+        assert!(!p["content"].to_string().contains("\"image\""), "the cover is not in the text: {p}");
+        covers.push(p["cover"].clone());
+    }
+    let own = covers[0].as_str().unwrap();
+    assert!(own.starts_with("/api/attachments/") && own.ends_with("/content"), "{own}");
+    assert_eq!(covers[1], "https://notion.example/images/page-cover/sample.jpg");
+    assert_eq!(covers[2], Value::Null);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn pages_and_databases_own_the_folder_with_their_name() {
     let app = common::spawn().await;
     let owner = app.setup().await;

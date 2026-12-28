@@ -20,6 +20,8 @@ pub struct HtmlPage {
     pub attachments: Vec<(String, String)>,
     /// Notion HTML export: the discussions below the page.
     pub discussions: Vec<Vec<notion_html::Comment>>,
+    /// Notion HTML export: the page's cover picture.
+    pub cover: Option<String>,
 }
 
 /// Plain HTML has no Confluence references to resolve.
@@ -204,7 +206,14 @@ pub fn convert(src: &str) -> HtmlPage {
             }
         }
     }
-    HtmlPage { title: title.map(|t| t.chars().take(255).collect()), doc, parent_href, attachments, discussions: notion_html::discussions(&root) }
+    HtmlPage {
+        title: title.map(|t| t.chars().take(255).collect()),
+        doc,
+        parent_href,
+        attachments,
+        discussions: notion_html::discussions(&root),
+        cover: notion_html::article(&root).and_then(notion_html::cover),
+    }
 }
 
 #[cfg(test)]

@@ -402,6 +402,7 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
     let html_files: Vec<(String, Bytes)> = files.iter().filter(|(n, _)| is_html(n)).cloned().collect();
     let mut html_meta: HashMap<String, (Option<String>, Vec<(String, String)>)> = HashMap::new();
     let mut discussions: HashMap<String, Vec<Vec<crate::notion_html::Comment>>> = HashMap::new();
+    let mut covers: HashMap<String, String> = HashMap::new();
     if !html_files.is_empty() {
         let pages = tokio::task::spawn_blocking(move || {
             html_files.into_iter().map(|(n, d)| (n, crate::html_import::convert(&String::from_utf8_lossy(&d)))).collect::<Vec<_>>()
@@ -410,6 +411,9 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
         .map_err(|e| ApiError::Internal(e.into()))?;
         for (name, p) in pages {
             word.insert(name.clone(), (p.title, p.doc));
+            if let Some(c) = p.cover {
+                covers.insert(name.clone(), c);
+            }
             if !p.discussions.is_empty() {
                 discussions.insert(name.clone(), p.discussions);
             }
@@ -832,6 +836,7 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
     };
     let mut discussions: HashMap<Uuid, Vec<Vec<crate::notion_html::Comment>>> =
         discussions.into_iter().filter_map(|(n, d)| path_index.get(&n).map(|id| (*id, d))).collect();
+    let covers: HashMap<Uuid, String> = covers.into_iter().filter_map(|(n, c)| path_index.get(&n).map(|id| (*id, c))).collect();
     let mut comment_authors: HashMap<String, Uuid> = HashMap::new();
     for (id, dir, mut doc) in pending_docs {
         // the comments' files and links are handled with those of the text
@@ -857,6 +862,8 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
             }
         });
         refs.extend(listed.iter().map(|(h, _)| h.clone()).filter(|h| is_local_file(h) && !is_page_link(h)));
+        let cover = covers.get(&id);
+        refs.extend(cover.filter(|c| is_local_file(c)).cloned());
         // one attachment per file, however often the page refers to it
         let mut stored: HashMap<String, Uuid> = HashMap::new();
         // different files with the same name (from different folders) must not replace each other
@@ -944,6 +951,10 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
         });
         for (c, d) in discussions.iter_mut().flatten().zip(doc.content.split_off(blocks)) {
             c.doc = d;
+        }
+        // a cover from the web stays there: nothing is fetched
+        if let Some(c) = cover.map(|c| urls.get(c).unwrap_or(c)).filter(|c| crate::routes::pages::valid_cover(c)) {
+            sqlx::query("UPDATE pages SET cover = $2 WHERE id = $1").bind(id).bind(c).execute(&state.db).await?;
         }
         import_discussions(state, user, id, discussions, &mut comment_authors).await?;
         sqlx::query("UPDATE pages SET content = $2, text_content = $3 WHERE id = $1")

@@ -60,6 +60,11 @@ pub fn property_lines(src: &str) -> String {
     out
 }
 
+/// The cover picture: a file of the export or one from the web (Notion's gallery, Unsplash).
+pub fn cover(article: &Element) -> Option<String> {
+    find(article, &|e| has_class(e, "page-cover-image"))?.attr("src").map(String::from)
+}
+
 /// The discussions below the page: each its first comment and the replies to it.
 pub fn discussions(root: &Element) -> Vec<Vec<Comment>> {
     // a toggle list in the page's text can look alike: only what is outside of it counts
