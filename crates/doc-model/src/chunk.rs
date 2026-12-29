@@ -171,8 +171,13 @@ fn strip_images(md: &str) -> String {
         // the destination ends at the first ')' outside quotes
         let mut end = None;
         let mut quoted = false;
+        let mut escaped = false;
         for (i, ch) in tail.char_indices() {
+            if std::mem::take(&mut escaped) {
+                continue;
+            }
             match ch {
+                '\\' => escaped = true,
                 '"' => quoted = !quoted,
                 ')' if !quoted => {
                     end = Some(i);
@@ -341,6 +346,7 @@ mod tests {
     fn images_become_descriptions() {
         assert_eq!(strip_images("See ![Network diagram](/api/attachments/1/content \"Fig (1)\") here"), "See [Image: Network diagram] here");
         assert_eq!(strip_images("![](x.png)\n\ntext"), "text");
+        assert_eq!(strip_images(r#"![A](<a \(1\) b.png> "say \"x\" (y)") text"#), "[Image: A] text");
         assert_eq!(strip_images("no ![image"), "no ![image");
     }
 

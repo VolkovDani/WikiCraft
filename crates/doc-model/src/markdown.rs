@@ -793,7 +793,7 @@ impl MdWriter {
             nodes::DRAWING => {
                 if let Some(src) = n.attr_str("preview") {
                     let alt = n.attr_str("title").unwrap_or("Drawing").replace(['[', ']'], "");
-                    self.line(prefix, &format!("![{alt}]({src})"));
+                    self.line(prefix, &format!("![{alt}]({})", md_url(src)));
                 }
             }
             nodes::TOC => self.line(prefix, TOC_COMMENT),
@@ -1021,7 +1021,7 @@ fn inline_md(content: &[Node]) -> String {
                 // the caption (else the title) as the Markdown image title
                 let title = n.attr_str("caption").or(n.attr_str("title")).filter(|t| !t.trim().is_empty());
                 let title = title.map(|t| format!(" \"{}\"", t.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', " "))).unwrap_or_default();
-                s.push_str(&format!("![{}]({}{title})", md_escape(n.attr_str("alt").unwrap_or("")), n.attr_str("src").unwrap_or("")));
+                s.push_str(&format!("![{}]({}{title})", md_escape(n.attr_str("alt").unwrap_or("")), md_url(n.attr_str("src").unwrap_or(""))));
             }
             nodes::MENTION => s.push_str(&format!("@{}", n.attr_str("label").or(n.attr_str("id")).unwrap_or("user"))),
             nodes::STATUS => s.push_str(&format!("`{}`", n.attr_str("text").unwrap_or("").to_uppercase())),
@@ -1159,6 +1159,23 @@ mod tests {
         assert_eq!(line("a <blink>b</blink>"), "a []<blink>[code]b[]</blink>[code]");
         // only within one element
         assert_eq!(line("a <u>b *c</u> d*"), "a []<u>[code]b []c[italic]</u>[italic code] d[italic]");
+    }
+
+    #[test]
+    fn picture_addresses_survive_a_round_trip() {
+        for src in ["a b.png", "a (1).png", "a) b.png", "a<b>.png", "/api/attachments/1/plain.png"] {
+            let picture = Node::new(nodes::IMAGE).attr("src", src).attr("alt", "x").attr("caption", "Say \"hi\"");
+            let drawing = Node::new(nodes::DRAWING).attr("preview", src).attr("title", "Plan");
+            let md = pm_to_markdown(&Node::new(nodes::DOC).with_content(vec![picture, drawing]));
+            let back = markdown_to_pm(&md).doc;
+            let mut found = Vec::new();
+            back.walk(&mut |n| {
+                if n.kind == nodes::IMAGE {
+                    found.push(n.attr_str("src"))
+                }
+            });
+            assert_eq!(found, [Some(src), Some(src)], "{md}");
+        }
     }
 
     #[test]
