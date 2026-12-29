@@ -467,6 +467,7 @@
  "Cell colour {name}": "Couleur de cellule {name}",
  "Center": "Centrer",
  "Change": "Changer",
+ "Change {property} of “{title}”": "Modifier {property} de « {title} »",
  "Change cover": "Changer la couverture",
  "Change e-mail settings": "Modifier les réglages des e-mails",
  "Change icon": "Changer l’icône",
