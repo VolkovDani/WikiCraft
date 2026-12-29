@@ -507,7 +507,7 @@ export default function PageView({ pageId }: { pageId?: string } = {}) {
             {editing && !whiteboard && !p.draft && p.kind !== 'folder' && <MinorEditToggle pageId={p.id} />}
             {!canEdit && <span className="badge">{tr('Read only')}</span>}
           </div>
-          <PageProperties page={p} canEdit={editing} adding={editing && addingProp} onAddingDone={() => setAddingProp(false)} />
+          <PageProperties key={p.id} page={p} canEdit={editing} adding={editing && addingProp} onAddingDone={() => setAddingProp(false)} />
           {p.access.archivedPage && (
             <div className="archived-banner">
               <Archive size={15} />
