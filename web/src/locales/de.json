@@ -450,6 +450,7 @@
  "Cell colour {name}": "Zellenfarbe {name}",
  "Center": "Zentrieren",
  "Change": "Ändern",
+ "Change {property} of “{title}”": "{property} von „{title}“ ändern",
  "Change cover": "Titelbild ändern",
  "Change e-mail settings": "E-Mail-Einstellungen ändern",
  "Change icon": "Symbol ändern",

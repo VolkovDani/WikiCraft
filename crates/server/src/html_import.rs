@@ -9,6 +9,8 @@ use wikicraft_confluence::dom::{self, Dom, Element};
 use wikicraft_confluence::storage::{self, Resolver, Stats};
 use wikicraft_doc_model::{Node, nodes};
 
+use crate::notion_html;
+
 pub struct HtmlPage {
     pub title: Option<String>,
     pub doc: Node,
@@ -16,6 +18,14 @@ pub struct HtmlPage {
     pub parent_href: Option<String>,
     /// Confluence HTML export: files listed below the page, as (href, file name).
     pub attachments: Vec<(String, String)>,
+    /// Notion HTML export: the discussions below the page.
+    pub discussions: Vec<Vec<notion_html::Comment>>,
+    /// Notion HTML export: the page is a database, its body the table that is in its CSV file too.
+    pub database: bool,
+    /// Notion HTML export: the properties of a database row, see [`notion_html::property_lines`].
+    pub properties: String,
+    /// Notion HTML export: the page's cover picture.
+    pub cover: Option<String>,
 }
 
 /// Plain HTML has no Confluence references to resolve.
@@ -46,7 +56,8 @@ impl Resolver for NoRefs {
 const RAW: &[&str] = &["script", "style", "noscript", "template", "textarea", "iframe", "svg", "math", "object"];
 
 /// Elements that are never page content.
-const DROP: &[&str] = &["head", "title", "nav", "form", "button", "input", "select", "option", "embed", "canvas", "video", "audio", "link", "meta", "base"];
+const DROP: &[&str] =
+    &["head", "title", "nav", "form", "button", "input", "select", "option", "embed", "canvas", "video", "audio", "link", "meta", "base", "annotation"];
 
 fn strip_raw(src: &str) -> String {
     let lower = src.to_ascii_lowercase(); // same byte offsets as `src`
@@ -65,7 +76,11 @@ fn strip_raw(src: &str) -> String {
             .find(|t| rest[1..].starts_with(**t) && rest[1 + t.len()..].chars().next().is_none_or(|c| c.is_ascii_whitespace() || c == '>' || c == '/'))
         {
             let close = format!("</{tag}");
-            rest.find(&close).map(|e| rest[e..].find('>').map(|g| at + e + g + 1).unwrap_or(src.len()))
+            let end = rest.find(&close);
+            if let Some(tex) = end.filter(|_| *tag == "math").and_then(|e| tex_annotation(&src[at..at + e])) {
+                out.push_str(tex);
+            }
+            end.map(|e| rest[e..].find('>').map(|g| at + e + g + 1).unwrap_or(src.len()))
         } else {
             out.push('<');
             i = at + 1;
@@ -77,18 +92,29 @@ fn strip_raw(src: &str) -> String {
     out
 }
 
-fn has_class(el: &Element, class: &str) -> bool {
+/// The element in a `<math>` with the equation's source, as KaTeX writes it. An importer that knows
+/// where equations are reads it; elsewhere it goes.
+fn tex_annotation(math: &str) -> Option<&str> {
+    const END: &str = "</annotation>";
+    let is_tex = |at: &usize| math[*at + 1..].split(['<', '>']).next().is_some_and(|tag| tag.contains("application/x-tex"));
+    let element = &math[math.match_indices("<annotation").map(|(at, _)| at).find(is_tex)?..];
+    let element = &element[..element.find(END)? + END.len()];
+    // text only
+    (element.matches('<').count() == 2).then_some(element)
+}
+
+pub(crate) fn has_class(el: &Element, class: &str) -> bool {
     el.attr("class").is_some_and(|c| c.split_ascii_whitespace().any(|x| x == class))
 }
 
-fn find<'a>(el: &'a Element, pred: &dyn Fn(&Element) -> bool) -> Option<&'a Element> {
+pub(crate) fn find<'a>(el: &'a Element, pred: &dyn Fn(&Element) -> bool) -> Option<&'a Element> {
     if pred(el) {
         return Some(el);
     }
     el.elements().find_map(|c| find(c, pred))
 }
 
-fn find_all<'a>(el: &'a Element, pred: &dyn Fn(&Element) -> bool, out: &mut Vec<&'a Element>) {
+pub(crate) fn find_all<'a>(el: &'a Element, pred: &dyn Fn(&Element) -> bool, out: &mut Vec<&'a Element>) {
     if pred(el) {
         out.push(el);
     }
@@ -97,7 +123,7 @@ fn find_all<'a>(el: &'a Element, pred: &dyn Fn(&Element) -> bool, out: &mut Vec<
     }
 }
 
-fn text_of(el: &Element) -> String {
+pub(crate) fn text_of(el: &Element) -> String {
     el.text().split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -121,9 +147,34 @@ fn cleaned(el: &Element, drop_chrome: bool) -> Element {
     Element { name: el.name.clone(), attrs: el.attrs.clone(), children }
 }
 
-/// Converts one HTML file.
+/// The document for an element that is content as a whole.
+pub(crate) fn convert_content(el: &Element) -> Node {
+    storage::convert_element(&cleaned(el, false), &NoRefs, &mut Stats::default())
+}
+
+fn parse(src: &str) -> Element {
+    dom::parse(&strip_raw(src)).0
+}
+
+/// The targets of the links in an HTML file.
+pub fn link_targets(src: &str) -> Vec<String> {
+    let root = parse(src);
+    let mut links = Vec::new();
+    find_all(&root, &|e| e.name.eq_ignore_ascii_case("a"), &mut links);
+    links.into_iter().filter_map(|a| a.attr("href")).map(String::from).collect()
+}
+
+/// Converts one HTML file. Up to 200 elements within each other are too much for the converter on
+/// the 2 MB stack of a worker thread, and an overflow would end the server.
 pub fn convert(src: &str) -> HtmlPage {
-    let (root, _) = dom::parse(&strip_raw(src));
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().stack_size(32 << 20).spawn_scoped(scope, || convert_file(src));
+        thread.expect("a thread for the conversion").join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+fn convert_file(src: &str) -> HtmlPage {
+    let root = parse(src);
     let lname = |e: &Element, n: &str| e.name.eq_ignore_ascii_case(n);
     let main_content = find(&root, &|e| e.attr("id") == Some("main-content"));
     let confluence = main_content.is_some();
@@ -131,7 +182,11 @@ pub fn convert(src: &str) -> HtmlPage {
         Some(e) => (e, false),
         None => (find(&root, &|e| lname(e, "body")).unwrap_or(&root), true),
     };
-    let content = cleaned(content_el, drop_chrome);
+    let notion = notion_html::article(&root);
+    let content = match notion {
+        Some(article) => cleaned(&notion_html::content(article), false),
+        None => cleaned(content_el, drop_chrome),
+    };
     let mut doc = storage::convert_element(&content, &NoRefs, &mut Stats::default());
 
     // title: Confluence's "Space : Page" heading, the document title, the first H1
@@ -180,7 +235,16 @@ pub fn convert(src: &str) -> HtmlPage {
             }
         }
     }
-    HtmlPage { title: title.map(|t| t.chars().take(255).collect()), doc, parent_href, attachments }
+    HtmlPage {
+        title: title.map(|t| t.chars().take(255).collect()),
+        doc,
+        parent_href,
+        attachments,
+        discussions: notion_html::discussions(&root),
+        database: notion.is_some_and(notion_html::is_database),
+        properties: notion.map(notion_html::property_lines).unwrap_or_default(),
+        cover: notion.and_then(notion_html::cover),
+    }
 }
 
 #[cfg(test)]
@@ -205,6 +269,36 @@ mod tests {
         for unwanted in ["Menu", "Copyright", "color: red", "document.write", "\"level\":1"] {
             assert!(!s.contains(unwanted), "{unwanted} kept: {s}");
         }
+    }
+
+    #[test]
+    fn equations_of_other_sites_have_their_text_once() {
+        let math = |inner: &str| format!("<html><body><p>So <span><math><mi>x</mi>{inner}</math></span><span>x2</span> holds</p></body></html>");
+        for inner in [
+            "<annotation encoding=\"application/x-tex\">x^2</annotation>",
+            "<annotation encoding=\"application/x-tex\">x<b>^2</b></annotation>",
+            "<annotation encoding=\"application/x-tex\">x^2",
+            "<annotation>x</annotation><annotation class=\"a\" encoding='application/x-tex'>x^2</annotation>",
+            "",
+        ] {
+            assert_eq!(wikicraft_doc_model::text::plain_text(&convert(&math(inner)).doc).trim(), "So x2 holds", "{inner}");
+        }
+    }
+
+    #[test]
+    fn deeply_nested_elements() {
+        for (open, close) in [("<div>", "</div>"), ("<b>", "</b>"), ("<blockquote>", "</blockquote>"), ("<ul><li>", "</li></ul>")] {
+            let p = convert(&format!("<html><body>{}<p>Innermost</p>{}<p>After</p></body></html>", open.repeat(300), close.repeat(300)));
+            let s = wikicraft_doc_model::text::plain_text(&p.doc);
+            assert!(s.contains("Innermost") && s.contains("After"), "{open} {s}");
+        }
+    }
+
+    #[test]
+    fn many_unfinished_annotations_take_linear_time() {
+        let start = std::time::Instant::now();
+        assert_eq!(tex_annotation(&"<annotation ".repeat(200_000)), None);
+        assert!(start.elapsed().as_secs() < 5);
     }
 
     #[test]

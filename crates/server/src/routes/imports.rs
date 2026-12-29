@@ -348,14 +348,48 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
     } else {
         files.push((filename.to_string(), Bytes::from(tokio::fs::read(path).await.map_err(|e| ApiError::Internal(e.into()))?)));
     }
-    // Word documents are converted up front; their images become files next to them. With
+    // HTML pages (plain sites, Notion and Confluence HTML exports) and Word documents are converted
+    // up front
+    let is_html = |n: &str| {
+        let l = n.to_lowercase();
+        l.ends_with(".html") || l.ends_with(".htm")
+    };
+    let html_files: Vec<(String, Bytes)> = files.iter().filter(|(n, _)| is_html(n)).cloned().collect();
+    let html: Vec<(String, crate::html_import::HtmlPage)> = if html_files.is_empty() {
+        vec![]
+    } else {
+        tokio::task::spawn_blocking(move || html_files.into_iter().map(|(n, d)| (n, crate::html_import::convert(&String::from_utf8_lossy(&d)))).collect())
+            .await
+            .map_err(|e| ApiError::Internal(e.into()))?
+    };
+    // The images of Word documents become files next to them. With
     // `splitHeadings` (1–3) each heading of that level or above starts a page of its own.
     let split_level: i64 = fields.get("splitHeadings").and_then(|v| v.trim().parse().ok()).filter(|l| (1..=3).contains(l)).unwrap_or(0);
-    // A Word file that a Markdown page links to (a file attached in Notion) stays a file: it
+    // A Word file that a Markdown or HTML page links to (a file attached in Notion) stays a file: it
     // becomes that page's attachment instead of a page of its own.
-    let linked_docx = linked_word_files(&files);
+    let linked_docx = linked_word_files(&files, &html);
     let is_docx = |n: &str| n.to_lowercase().ends_with(".docx") && !linked_docx.contains(n);
     let mut word: HashMap<String, (Option<String>, Node)> = HashMap::new();
+    // Confluence's export also names each page's parent (breadcrumbs) and its attachments
+    let mut html_meta: HashMap<String, (Option<String>, Vec<(String, String)>)> = HashMap::new();
+    let mut discussions: HashMap<String, Vec<Vec<crate::notion_html::Comment>>> = HashMap::new();
+    let mut covers: HashMap<String, String> = HashMap::new();
+    let mut databases: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut html_properties: HashMap<String, String> = HashMap::new();
+    for (name, p) in html {
+        html_properties.insert(name.clone(), p.properties);
+        word.insert(name.clone(), (p.title, p.doc));
+        if p.database {
+            databases.insert(name.clone());
+        }
+        if let Some(c) = p.cover {
+            covers.insert(name.clone(), c);
+        }
+        if !p.discussions.is_empty() {
+            discussions.insert(name.clone(), p.discussions);
+        }
+        html_meta.insert(name, (p.parent_href, p.attachments));
+    }
     let docx_files: Vec<(String, Bytes)> = files.iter().filter(|(n, _)| is_docx(n)).cloned().collect();
     // images extracted from Word files count against one budget for the whole import
     const MAX_EXTRACTED: usize = 512 << 20;
@@ -392,25 +426,6 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
             continue;
         }
         word.insert(name, (converted.title, converted.doc));
-    }
-    // HTML pages too (plain sites, Notion and Confluence HTML exports); Confluence's export
-    // also names each page's parent (breadcrumbs) and its attachments
-    let is_html = |n: &str| {
-        let l = n.to_lowercase();
-        l.ends_with(".html") || l.ends_with(".htm")
-    };
-    let html_files: Vec<(String, Bytes)> = files.iter().filter(|(n, _)| is_html(n)).cloned().collect();
-    let mut html_meta: HashMap<String, (Option<String>, Vec<(String, String)>)> = HashMap::new();
-    if !html_files.is_empty() {
-        let pages = tokio::task::spawn_blocking(move || {
-            html_files.into_iter().map(|(n, d)| (n, crate::html_import::convert(&String::from_utf8_lossy(&d)))).collect::<Vec<_>>()
-        })
-        .await
-        .map_err(|e| ApiError::Internal(e.into()))?;
-        for (name, p) in pages {
-            word.insert(name.clone(), (p.title, p.doc));
-            html_meta.insert(name, (p.parent_href, p.attachments));
-        }
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
     let is_md = |n: &str| n.to_lowercase().ends_with(".md") || n.to_lowercase().ends_with(".markdown");
@@ -566,6 +581,7 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
     }
     // CSV files (Notion databases) become table pages; a "DB.csv" next to "DB/" is that
     // folder's page, and first-column cells link to the row pages
+    let html_ids: std::collections::HashSet<Uuid> = html_meta.keys().filter_map(|n| path_index.get(n)).copied().collect();
     let csv_names: Vec<&String> = files.iter().map(|(n, _)| n).filter(|n| n.to_lowercase().ends_with(".csv")).collect();
     for name in csv_names.iter().copied() {
         let lower = name.to_lowercase();
@@ -602,7 +618,10 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
             }
         }
         // two pages of one title: Notion's property lines tell which row is whose
-        let text = |path: &str| files.iter().find(|(n, _)| n == path).map(|(_, data)| String::from_utf8_lossy(data)).unwrap_or_default();
+        let text = |path: &str| match html_properties.get(path) {
+            Some(lines) => lines.as_str().into(),
+            None => files.iter().find(|(n, _)| n == path).map(|(_, data)| String::from_utf8_lossy(data)).unwrap_or_default(),
+        };
         let mut page_of_row = pages_of_rows(&rows, &row_pages, text);
         // Notion's CSV files leave out some rows (such as new ones without a title), but their
         // pages have the property lines. In a folder without an id, the pages can also belong to
@@ -696,7 +715,11 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
         let doc = Node::doc(vec![Node::new(nodes::TABLE).with_content(table_rows)]);
         let title = clean_name(stem);
         let folder_dir = if dirs.contains(&own_dir) { Some(&own_dir) } else { notion_dirs.get(&own_dir) };
-        let id = if let Some(fd) = folder_dir {
+        // Notion's HTML export has some databases as a page as well: with their description
+        let as_page = [".html", ".htm"].iter().map(|e| format!("{own_dir}{e}")).find(|n| databases.contains(n)).and_then(|n| path_index.get(&n)).copied();
+        let id = if let Some(page) = as_page {
+            page
+        } else if let Some(fd) = folder_dir {
             let folder =
                 ensure_folder(state, user, space.id, root_parent, &mut folder_pages, fd, &mut pos, &mut created).await?.ok_or(ApiError::bad("bad folder"))?;
             sqlx::query("UPDATE pages SET title = $2 WHERE id = $1").bind(folder).bind(&title).execute(&state.db).await?;
@@ -777,7 +800,8 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
                     tracing::warn!("{name}: properties of a row skipped: {e}");
                     continue;
                 }
-                if let Some((_, _, doc)) = pending_docs.iter_mut().find(|(id, _, _)| id == pid) {
+                // (only the Markdown export has the lines in the text)
+                if let Some((_, _, doc)) = pending_docs.iter_mut().find(|(id, _, _)| id == pid && !html_ids.contains(id)) {
                     let row: Vec<(&str, &str)> = headers.iter().map(String::as_str).zip(r.iter().map(String::as_str)).skip(1).collect();
                     doc.content.drain(..property_paragraphs(&doc.content, &row));
                     if doc.content.is_empty() {
@@ -794,7 +818,14 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
         if lower.ends_with("_all.csv") {
             path_index.insert(format!("{}.csv", &name[..name.len() - 8]), id);
         }
-        pending_docs.push((id, dir.to_string(), doc));
+        match pending_docs.iter_mut().find(|(page, _, _)| as_page == Some(*page)) {
+            // its own table shows the same rows, without links to all of the pages
+            Some((_, _, page)) => {
+                page.content.retain(|n| n.kind != nodes::TABLE && !wikicraft_doc_model::text::plain_text(n).trim().is_empty());
+                page.content.extend(doc.content);
+            }
+            None => pending_docs.push((id, dir.to_string(), doc)),
+        }
     }
 
     // Confluence HTML export: all pages sit in one folder, the breadcrumbs give the hierarchy
@@ -840,7 +871,22 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
             .or_else(|| assets.iter().find(|(k, _)| k.ends_with(&format!("/{decoded}")) || **k == decoded))
             .map(|(k, v)| (k.clone(), v.clone()))
     };
+    let mut discussions: HashMap<Uuid, Vec<Vec<crate::notion_html::Comment>>> =
+        discussions.into_iter().filter_map(|(n, d)| path_index.get(&n).map(|id| (*id, d))).collect();
+    let covers: HashMap<Uuid, String> = covers.into_iter().filter_map(|(n, c)| path_index.get(&n).map(|id| (*id, c))).collect();
+    let mut comments = CommentImport::default();
     for (id, dir, mut doc) in pending_docs {
+        // the comments' files and links are handled with those of the text
+        let mut discussions = discussions.remove(&id).unwrap_or_default();
+        if !a.perms.has(Perm::AddComments) {
+            // no comments from somebody who may not write any: they stay below the text
+            for discussion in discussions.drain(..) {
+                doc.content.push(Node::new(nodes::HORIZONTAL_RULE));
+                doc.content.extend(discussion.into_iter().flat_map(|c| c.signed()));
+            }
+        }
+        let blocks = doc.content.len();
+        doc.content.extend(discussions.iter_mut().flatten().map(|c| std::mem::take(&mut c.doc)));
         // file names the page lists for its attachments (Confluence HTML export)
         let listed: Vec<(String, String)> = html_pages.get(&id).map(|n| html_meta[*n].1.clone()).unwrap_or_default();
         let names: HashMap<String, String> = listed.iter().map(|(h, n)| (local_target(&dir, h), n.clone())).collect();
@@ -860,6 +906,8 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
             }
         });
         refs.extend(listed.iter().map(|(h, _)| h.clone()).filter(|h| is_local_file(h) && !is_page_link(h)));
+        let cover = covers.get(&id);
+        refs.extend(cover.filter(|c| is_local_file(c)).cloned());
         // one attachment per file, however often the page refers to it
         let mut stored: HashMap<String, Uuid> = HashMap::new();
         // different files with the same name (from different folders) must not replace each other
@@ -930,8 +978,8 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
                         // the exact file first (relative to this page), then by file name / title
                         let joined = normalize_path(&if dir.is_empty() { decoded.clone() } else { format!("{dir}/{decoded}") });
                         let stem = decoded.rsplit('/').next().unwrap_or(&decoded).rsplit_once('.').map(|(s, _)| s).unwrap_or(&decoded).to_string();
-                        // Notion links to a database as "DB <id>.md", but exports it as a CSV file only
-                        let database = || joined.strip_suffix(".md").and_then(|s| path_index.get(&format!("{s}.csv")));
+                        // Notion links to a database as "DB <id>.md" or ".html", but exports it as a CSV file only
+                        let database = || joined.strip_suffix(".md").or_else(|| joined.strip_suffix(".html")).and_then(|s| path_index.get(&format!("{s}.csv")));
                         Some(match path_index.get(&joined).or_else(database).or_else(|| title_index.get(&stem.to_lowercase())) {
                             Some(pid) => format!("/pages/{pid}{hash}"),
                             None => format!("/missing?space={}&title={}", space.key, stem),
@@ -945,6 +993,14 @@ async fn import_markdown(state: &AppState, user: &User, path: &std::path::Path, 
                 }
             }
         });
+        for (c, d) in discussions.iter_mut().flatten().zip(doc.content.split_off(blocks)) {
+            c.doc = d;
+        }
+        // a cover from the web stays there: nothing is fetched
+        if let Some(c) = cover.map(|c| urls.get(c).unwrap_or(c)).filter(|c| crate::routes::pages::valid_cover(c)) {
+            sqlx::query("UPDATE pages SET cover = $2 WHERE id = $1").bind(id).bind(c).execute(&state.db).await?;
+        }
+        import_discussions(state, user, id, discussions, &mut comments).await?;
         sqlx::query("UPDATE pages SET content = $2, text_content = $3 WHERE id = $1")
             .bind(id)
             .bind(doc.to_json())
@@ -975,7 +1031,7 @@ fn related_pages(value: &str) -> Option<Vec<(&str, &str)>> {
     let is_page = |href: &str| {
         let path = href.split('?').next().unwrap_or(href);
         let at_notion = ["https://www.notion.so/", "https://notion.so/", "https://app.notion.com/"].iter().any(|site| path.starts_with(site));
-        let name = if at_notion { Some(path) } else { path.strip_suffix(".md") };
+        let name = if at_notion { Some(path) } else { path.strip_suffix(".md").or_else(|| path.strip_suffix(".html")) };
         name.and_then(|n| n.len().checked_sub(32).and_then(|at| n.get(at..))).is_some_and(|id| id.chars().all(|c| c.is_ascii_hexdigit()))
     };
     let value = value.trim();
@@ -1029,6 +1085,100 @@ fn relation_value(pages: &[(String, Option<Uuid>)], list: bool) -> (&'static str
             ("multiselect", json!(labels.collect::<Vec<_>>()))
         }
     }
+}
+
+/// Who and when for the comments of an import.
+#[derive(Default)]
+struct CommentImport {
+    /// The accounts of the authors by name.
+    authors: HashMap<String, Uuid>,
+    /// The time zone of the importing user.
+    zone: Option<String>,
+}
+
+/// The comments of a page of Notion's HTML export. As in a Confluence import, an author gets an
+/// account that can't sign in and that administrators can merge into the person's own. Only
+/// administrators write in the name of others that way: anybody else's import has the comments
+/// as their own, below the author's name and the time.
+async fn import_discussions(
+    state: &AppState,
+    user: &User,
+    page: Uuid,
+    discussions: Vec<Vec<crate::notion_html::Comment>>,
+    known: &mut CommentImport,
+) -> ApiResult<()> {
+    let mut n = 0;
+    for discussion in discussions {
+        let mut first: Option<Uuid> = None;
+        for mut c in discussion {
+            let (author, time, doc) = if user.is_admin() {
+                let author = match known.authors.get(&c.author) {
+                    _ if c.author.is_empty() => None,
+                    Some(id) => Some(*id),
+                    None => {
+                        let id = notion_author(state, user, &c.author).await?;
+                        known.authors.insert(c.author.clone(), id);
+                        Some(id)
+                    }
+                };
+                // the times have no seconds: the order of the comments goes below them
+                let time = notion_time(&c.time).map(|t| t + chrono::Duration::microseconds(n));
+                if time.is_none() && !c.time.is_empty() {
+                    c.doc.content.insert(0, Node::paragraph(vec![Node::text(c.time.clone())]));
+                }
+                (author, time, c.doc)
+            } else {
+                (Some(user.id), None, Node::doc(c.signed()))
+            };
+            n += 1;
+            // the times are those of whoever exported: taken to be in the zone of who imports
+            if known.zone.is_none() {
+                let zone = sqlx::query_scalar(
+                    "SELECT COALESCE(z.name, 'UTC') FROM users u JOIN workspaces w ON w.id = u.workspace_id
+                       LEFT JOIN pg_timezone_names z ON z.name = COALESCE(u.timezone, NULLIF(w.settings->>'timeZone', '')) WHERE u.id = $1",
+                );
+                known.zone = Some(zone.bind(user.id).fetch_one(&state.db).await?);
+            }
+            let id = new_id();
+            sqlx::query(
+                "INSERT INTO comments (id, page_id, parent_id, author_id, content, text_content, created_at, updated_at)
+                 SELECT $1, $2, $3, $4, $5, $6, t.at, t.at FROM (SELECT COALESCE($7::timestamp AT TIME ZONE $8, clock_timestamp()) AS at) t",
+            )
+            .bind(id)
+            .bind(page)
+            .bind(first)
+            .bind(author)
+            .bind(doc.to_json())
+            .bind(wikicraft_doc_model::text::plain_text(&doc))
+            .bind(time)
+            .bind(&known.zone)
+            .execute(&state.db)
+            .await?;
+            first.get_or_insert(id);
+        }
+    }
+    Ok(())
+}
+
+/// The account for the author of a comment in a Notion export, known by name only.
+async fn notion_author(state: &AppState, user: &User, name: &str) -> ApiResult<Uuid> {
+    let name: String = name.chars().take(200).collect();
+    let id = sqlx::query_scalar(
+        "INSERT INTO users (id, workspace_id, name, role, status, external_ref) VALUES ($1, $2, $3, 'member', 'placeholder', $4)
+         ON CONFLICT (workspace_id, external_ref) WHERE external_ref IS NOT NULL DO UPDATE SET external_ref = EXCLUDED.external_ref RETURNING id",
+    )
+    .bind(new_id())
+    .bind(user.workspace_id)
+    .bind(&name)
+    .bind(format!("notion:{}", name.to_lowercase()))
+    .fetch_one(&state.db)
+    .await?;
+    Ok(id)
+}
+
+/// `Oct 13, 2026, 11:30 AM`
+fn notion_time(v: &str) -> Option<chrono::NaiveDateTime> {
+    ["%b %d, %Y, %I:%M %p", "%B %d, %Y, %I:%M %p", "%b %d, %Y, %H:%M", "%B %d, %Y, %H:%M"].iter().find_map(|f| chrono::NaiveDateTime::parse_from_str(v, f).ok())
 }
 
 /// The files in the "Files & media" properties of a Notion database row. Notion writes them as
@@ -1108,31 +1258,38 @@ fn unused_name(name: &str, used: &mut std::collections::HashSet<String>) -> Stri
     candidate
 }
 
-/// The Word files of an import that its Markdown pages link to.
-fn linked_word_files(files: &[(String, Bytes)]) -> std::collections::HashSet<String> {
+/// The Word files of an import that its Markdown and HTML pages link to. Only links that the
+/// import keeps count: a file in the menu of a site would otherwise get lost.
+fn linked_word_files(files: &[(String, Bytes)], html: &[(String, crate::html_import::HtmlPage)]) -> std::collections::HashSet<String> {
+    let word: std::collections::HashSet<&str> = files.iter().map(|(n, _)| n.as_str()).filter(|n| n.to_lowercase().ends_with(".docx")).collect();
     let mut linked = std::collections::HashSet::new();
-    if !files.iter().any(|(n, _)| n.to_lowercase().ends_with(".docx")) {
+    if word.is_empty() {
         return linked;
     }
-    let word: std::collections::HashSet<&str> = files.iter().map(|(n, _)| n.as_str()).filter(|n| n.to_lowercase().ends_with(".docx")).collect();
+    let mut add = |dir: &str, href: &str| {
+        if is_local_file(href) {
+            linked.extend(Some(local_target(dir, href)).filter(|t| word.contains(t.as_str())));
+        }
+    };
+    fn links(doc: &Node, dir: &str, add: &mut dyn FnMut(&str, &str)) {
+        doc.walk(&mut |n| n.marks.iter().filter(|m| m.kind == "link").filter_map(|m| m.attr_str("href")).for_each(|h| add(dir, h)));
+    }
+    let folder = |name: &str| name.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
+    for (name, page) in html {
+        let dir = folder(name);
+        links(&page.doc, &dir, &mut add);
+        page.discussions.iter().flatten().for_each(|c| links(&c.doc, &dir, &mut add));
+        page.attachments.iter().for_each(|(href, _)| add(&dir, href));
+    }
     for (name, data) in files {
         let lower = name.to_lowercase();
         if !(lower.ends_with(".md") || lower.ends_with(".markdown")) {
             continue;
         }
-        let dir = name.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        let dir = folder(name);
         let text = String::from_utf8_lossy(data);
-        linked.extend(property_files(&text, dir, |f| word.contains(f)).iter().map(|h| local_target(dir, h)));
-        markdown::markdown_to_pm(&text).doc.walk(&mut |n| {
-            for m in n.marks.iter().filter(|m| m.kind == "link") {
-                if let Some(href) = m.attr_str("href").filter(|h| is_local_file(h)) {
-                    let target = local_target(dir, href);
-                    if target.to_lowercase().ends_with(".docx") {
-                        linked.insert(target);
-                    }
-                }
-            }
-        });
+        property_files(&text, &dir, |f| word.contains(f)).iter().for_each(|h| add(&dir, h));
+        links(&markdown::markdown_to_pm(&text).doc, &dir, &mut add);
     }
     linked
 }
@@ -1288,7 +1445,7 @@ fn notion_folders(files: &[(String, Bytes)], dirs: &std::collections::HashSet<St
     for (name, data) in files {
         let Some((stem, ext)) = name.rsplit_once('.') else { continue };
         let stem = match ext.to_lowercase().as_str() {
-            "md" | "markdown" => stem,
+            "md" | "markdown" | "html" | "htm" => stem,
             "csv" => stem.trim_end_matches("_all"),
             _ => continue,
         };
@@ -1330,6 +1487,10 @@ fn notion_folders(files: &[(String, Bytes)], dirs: &std::collections::HashSet<St
                     return parse_csv(&text).iter().skip(1).filter_map(|r| r.first()).filter(|t| children.contains(&t.trim().to_lowercase())).count();
                 }
                 let dir = name.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                if !(name.to_lowercase().ends_with(".md") || name.to_lowercase().ends_with(".markdown")) {
+                    let links = crate::html_import::link_targets(&text);
+                    return links.iter().filter(|h| is_local_file(h) && local_target(dir, h).starts_with(&prefix)).count();
+                }
                 let mut found = 0;
                 markdown::markdown_to_pm(&text).doc.walk(&mut |n| {
                     let hrefs = n.marks.iter().filter(|m| m.kind == "link").filter_map(|m| m.attr_str("href")).chain(n.attr_str("src"));

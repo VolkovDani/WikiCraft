@@ -33,6 +33,10 @@ function tone(v: string) {
   return ['info', 'note', 'success', 'warning', 'error', 'neutral'][h % 6]
 }
 
+/** The look of a label that is in an input or can be picked for it. */
+const look = (label: string, colorOf?: (label: string) => string, button = ' prop-chip-btn') =>
+  colorOf ? { className: `board-tag${button}`, 'data-color': colorOf(label) } : { className: `prop-chip${button}`, 'data-tone': tone(label) }
+
 /** The labels in a value; a comma separates them in text. No label twice. */
 function labelsOf(v: PropertyData) {
   const all = (Array.isArray(v) ? v : String(v ?? '').split(',')).map((l) => l.trim()).filter(Boolean)
@@ -287,18 +291,24 @@ function PropertyEditor({
   )
 }
 
-function ValueInput({
+/** The input for a value. `onPick` is told about one that is complete with a click, and `colorOf`
+ *  gives the labels to pick from the colours they have where the input is. */
+export function ValueInput({
   type,
   value,
   label,
   suggestions,
   onChange,
+  onPick,
+  colorOf,
 }: {
   type: PropertyType
   value: PropertyData
   label: string | null
   suggestions: string[]
   onChange: (v: PropertyData, label?: string | null) => void
+  onPick?: (v: PropertyData) => void
+  colorOf?: (label: string) => string
 }) {
   const listId = useMemo(() => `prop-values-${Math.random().toString(36).slice(2)}`, [])
   const str = value === null ? '' : String(value)
@@ -317,25 +327,25 @@ function ValueInput({
           {suggestions.length > 0 && (
             <div className="row" style={{ gap: 4, flexWrap: 'wrap', marginTop: 6 }}>
               {suggestions.slice(0, 12).map((s) => (
-                <button key={s} type="button" className="prop-chip prop-chip-btn" data-tone={tone(s)} aria-pressed={s === str} onClick={() => onChange(s)}>{s}</button>
+                <button key={s} type="button" {...look(s, colorOf)} aria-pressed={s === str} onClick={() => (onPick ?? onChange)(s)}>{s}</button>
               ))}
             </div>
           )}
         </>
       )
     case 'multiselect':
-      return <LabelsInput value={value} suggestions={suggestions} onChange={onChange} />
+      return <LabelsInput value={value} suggestions={suggestions} onChange={onChange} colorOf={colorOf} />
     case 'user':
-      return <Picker kind="user" value={str} label={label} onChange={onChange} />
+      return <Picker kind="user" value={str} label={label} onChange={(v, l) => (v && onPick ? onPick(v) : onChange(v, l))} />
     case 'page':
-      return <Picker kind="page" value={str} label={label} onChange={onChange} />
+      return <Picker kind="page" value={str} label={label} onChange={(v, l) => (v && onPick ? onPick(v) : onChange(v, l))} />
     default:
       return <textarea className="input" rows={2} aria-label={tr('Value')} maxLength={5000} value={str} onChange={(e) => onChange(e.target.value)} />
   }
 }
 
 /** The labels of a multi-select: Enter or a comma adds the typed one, a click one used before. */
-function LabelsInput({ value, suggestions, onChange }: { value: PropertyData; suggestions: string[]; onChange: (labels: string[]) => void }) {
+function LabelsInput({ value, suggestions, onChange, colorOf }: { value: PropertyData; suggestions: string[]; onChange: (labels: string[]) => void; colorOf?: (label: string) => string }) {
   const [labels, setLabels] = useState(() => labelsOf(value))
   const [text, setText] = useState('')
   const input = useRef<HTMLInputElement>(null)
@@ -353,7 +363,7 @@ function LabelsInput({ value, suggestions, onChange }: { value: PropertyData; su
       {/* one box: the labels, then the place to type the next one */}
       <div className="prop-labels" onClick={(e) => e.target === e.currentTarget && input.current?.focus()}>
         {labels.map((l) => (
-          <span key={l} className="prop-chip" data-tone={tone(l)}>
+          <span key={l} {...look(l, colorOf, '')}>
             {l}
             <button type="button" className="prop-chip-x" aria-label={tr('Remove {name}', { name: l })} onClick={() => { change(labels.filter((x) => x !== l), text); input.current?.focus() }}><X size={12} /></button>
           </span>
@@ -379,7 +389,7 @@ function LabelsInput({ value, suggestions, onChange }: { value: PropertyData; su
       {offered.length > 0 && (
         <div className="prop-chips" style={{ marginTop: 6 }}>
           {offered.map((s) => (
-            <button key={s} type="button" className="prop-chip prop-chip-btn" data-tone={tone(s)} onClick={() => { add(s); input.current?.focus() }}>{s}</button>
+            <button key={s} type="button" {...look(s, colorOf)} onClick={() => { add(s); input.current?.focus() }}>{s}</button>
           ))}
         </div>
       )}

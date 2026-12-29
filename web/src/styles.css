@@ -1024,15 +1024,15 @@ button.page-prop-key-btn:hover, button.page-prop-key-btn:focus-visible { backgro
 .block-card.live-macro:has(> .props-board, .view-tabs) { background: none; border-color: transparent; padding-inline: 0; }
 .props-board { display: flex; gap: 12px; overflow-x: auto; align-items: flex-start; padding: 2px 2px 10px; line-height: 1.4; }
 /* label colours: mixed with the theme's own, so they fit light, dark and high-contrast themes */
-:is(.props-board, .view-menu, .macro-table) [data-color] { --lc: #8a8780; }
-:is(.props-board, .view-menu, .macro-table) [data-color="brown"] { --lc: #a4673f; }
-:is(.props-board, .view-menu, .macro-table) [data-color="orange"] { --lc: #e07b1f; }
-:is(.props-board, .view-menu, .macro-table) [data-color="yellow"] { --lc: #dba514; }
-:is(.props-board, .view-menu, .macro-table) [data-color="green"] { --lc: #3d9a63; }
-:is(.props-board, .view-menu, .macro-table) [data-color="blue"] { --lc: #2f86c9; }
-:is(.props-board, .view-menu, .macro-table) [data-color="purple"] { --lc: #8c5bc2; }
-:is(.props-board, .view-menu, .macro-table) [data-color="pink"] { --lc: #cf4f8f; }
-:is(.props-board, .view-menu, .macro-table) [data-color="red"] { --lc: #dc4f46; }
+:is(.props-board, .view-menu, .macro-table, .cell-editor) [data-color] { --lc: #8a8780; }
+:is(.props-board, .view-menu, .macro-table, .cell-editor) [data-color="brown"] { --lc: #a4673f; }
+:is(.props-board, .view-menu, .macro-table, .cell-editor) [data-color="orange"] { --lc: #e07b1f; }
+:is(.props-board, .view-menu, .macro-table, .cell-editor) [data-color="yellow"] { --lc: #dba514; }
+:is(.props-board, .view-menu, .macro-table, .cell-editor) [data-color="green"] { --lc: #3d9a63; }
+:is(.props-board, .view-menu, .macro-table, .cell-editor) [data-color="blue"] { --lc: #2f86c9; }
+:is(.props-board, .view-menu, .macro-table, .cell-editor) [data-color="purple"] { --lc: #8c5bc2; }
+:is(.props-board, .view-menu, .macro-table, .cell-editor) [data-color="pink"] { --lc: #cf4f8f; }
+:is(.props-board, .view-menu, .macro-table, .cell-editor) [data-color="red"] { --lc: #dc4f46; }
 .props-board-col { flex: 0 0 264px; background: color-mix(in srgb, var(--lc) 8%, var(--bg)); border-radius: 12px; padding: 10px 8px 4px; max-height: 75vh; overflow-y: auto; }
 .props-board-col[data-over] { box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--lc) 60%, var(--bg)); }
 .props-board-col header { display: flex; align-items: center; gap: 8px; padding: 0 4px 10px; }
@@ -1057,6 +1057,16 @@ button.page-prop-key-btn:hover, button.page-prop-key-btn:focus-visible { backgro
 .board-add { display: flex; align-items: center; gap: 6px; width: 100%; padding: 6px 8px; margin-bottom: 4px; border: 0; border-radius: 6px; background: none; color: color-mix(in srgb, var(--lc) 45%, var(--text)); font: inherit; font-size: 13.5px; cursor: pointer; }
 .board-add:hover { background: color-mix(in srgb, var(--lc) 14%, var(--bg)); }
 .board-field { display: flex; flex-wrap: wrap; gap: 5px; font-size: 13px; color: var(--text-soft); }
+.macro-table .table-add td { padding: 2px 4px; }
+.macro-table .table-add .board-add { margin: 0; color: var(--text-soft); }
+.macro-table .cell-editable { position: relative; cursor: pointer; }
+.macro-table .cell-editable:hover { background: var(--bg-hover); }
+.cell-edit { position: absolute; top: 5px; inset-inline-end: 4px; display: inline-flex; padding: 4px; border: 0; border-radius: 5px; background: var(--bg-hover); color: var(--text-soft); cursor: pointer; opacity: 0; }
+.cell-editable:hover .cell-edit, .cell-edit:focus-visible { opacity: 1; }
+@media (hover: none) { .cell-edit { opacity: 1; } }
+.cell-editor .prop-chip-btn { border: 0; }
+.cell-editor .prop-chip-btn[aria-pressed="true"] { box-shadow: 0 0 0 1.5px var(--lc); }
+.cell-editor { position: fixed; z-index: 60; padding: 6px; overflow: auto; box-shadow: var(--shadow); }
 .board-move { position: absolute; top: 7px; inset-inline-end: 7px; display: inline-flex; padding: 3px; border-radius: 5px; color: var(--text-soft); opacity: 0; }
 .board-move select { position: absolute; inset: 0; width: 100%; opacity: 0; cursor: pointer; }
 .props-board-card:hover .board-move, .board-move:focus-within { opacity: 1; background: var(--bg-hover); }

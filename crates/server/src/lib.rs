@@ -28,6 +28,7 @@ pub mod mail;
 pub mod mcp;
 pub mod metrics;
 pub mod mfa;
+pub mod notion_html;
 pub mod paths;
 pub mod pdf;
 pub mod purge;

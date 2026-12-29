@@ -2179,7 +2179,7 @@ test('page properties: typed values in a panel, and a properties report that fil
   await settings.getByLabel('Condition').selectOption('>=')
   await settings.getByLabel('Value').fill('3')
   await settings.getByRole('button', { name: 'Add filter' }).click()
-  await expect(report.locator('tbody tr')).toHaveCount(1)
+  await expect(report.locator('tr.table-row')).toHaveCount(1)
   await expect(report.locator('tbody')).toContainText('Launch plan')
   await settings.getByRole('button', { name: 'Remove the filter' }).click()
   await expect(report.locator('tbody')).toContainText('Hiring plan')
@@ -2307,7 +2307,7 @@ test('a properties report with many columns scrolls sideways instead of squeezin
   const wrap = page.locator('[data-macro="detailssummary"] .macro-table-wrap')
   const bar = page.locator('.table-scrollbar')
   const wider = () => wrap.evaluate((el) => el.scrollWidth - el.clientWidth)
-  await expect(wrap.locator('tbody tr')).toHaveCount(2)
+  await expect(wrap.locator('tr.table-row')).toHaveCount(2)
   await expect(wrap.getByRole('columnheader')).toHaveCount(17)
   const widths = await wrap.getByRole('columnheader').evaluateAll((cells) => cells.map((c) => c.getBoundingClientRect().width))
   expect(Math.round(Math.min(...widths))).toBeGreaterThanOrEqual(128)
@@ -2383,6 +2383,127 @@ test('a multi-select property takes several labels, and a board shows the page i
   await ctx.close()
 })
 
+test('properties are changed in the cells of a report, and pages added below it', async ({ browser }) => {
+  const ctx = await browser.newContext({ storageState: ownerState })
+  const headers = { 'x-wikicraft': '1' }
+  const create = async (title: string, parentId?: string) => {
+    const r = await ctx.request.post('/api/pages', { headers, data: { spaceKey: 'PRODUCT', title, parentId, markdown: title } })
+    expect(r.status()).toBe(201)
+    return (await r.json()).id as string
+  }
+  const parent = await create('Sensor tests')
+  const add = async (title: string, properties: object[]) => {
+    const id = await create(title, parent)
+    const r = await ctx.request.put(`/api/pages/${id}/properties`, { headers, data: { properties } })
+    expect(r.ok(), await r.text()).toBe(true)
+    return id
+  }
+  const first = await add('First run', [
+    { key: 'Result', type: 'select', value: 'Open' },
+    { key: 'Gases', type: 'multiselect', value: ['CO'] },
+    { key: 'Runs', type: 'number', value: 2 },
+    { key: 'Due', type: 'date', value: null },
+    { key: 'Notes', type: 'text', value: 'warm up' },
+    { key: 'Lead', type: 'user', value: (await (await ctx.request.get('/api/me')).json()).user.id },
+  ])
+  await add('Second run', [{ key: 'Result', type: 'select', value: 'Passed' }])
+  const headings = 'Result, Gases, Runs, Due, Notes, Lead'
+  const views = JSON.stringify([{ name: 'All', headings }, { name: 'By result', layout: 'table', group: 'Result', headings }])
+  await ctx.request.put(`/api/pages/${parent}/content`, { headers, data: { content: { type: 'doc', content: [{ type: 'macro', attrs: { name: 'detailssummary', params: { parent: '@self', views } } }] } } })
+  const saved = async (id: string) => Object.fromEntries((await (await ctx.request.get(`/api/pages/${id}/properties`)).json()).properties.map((p: { key: string; value: unknown }) => [p.key, p.value]))
+
+  const page = await ctx.newPage()
+  await page.goto(`/pages/${parent}`)
+  await expect(page.locator('.ProseMirror[contenteditable="true"]')).toBeVisible({ timeout: 20_000 })
+  const report = page.locator('[data-macro="detailssummary"]')
+  const cell = (title: string, column: number) => report.locator('.table-row', { hasText: title }).locator('td').nth(column)
+  const editor = page.locator('.cell-editor')
+
+  // a value used before is picked with one click
+  await cell('First run', 1).click()
+  await expect(page.locator('.bubble-menu, .bubble')).toHaveCount(0)
+  await editor.getByRole('button', { name: 'Passed' }).click()
+  await expect(editor).toHaveCount(0)
+  await expect(cell('First run', 1)).toHaveText('Passed')
+  // Enter saves, a click elsewhere too; the other properties stay
+  await cell('First run', 3).click()
+  await editor.getByLabel('Value').fill('7')
+  await editor.getByLabel('Value').press('Enter')
+  await expect(cell('First run', 3)).toHaveText('7')
+  await cell('First run', 4).click()
+  await editor.getByLabel('Value').fill('2026-03-09')
+  await page.locator('h1, .page-title').first().click()
+  await expect(editor).toHaveCount(0)
+  await cell('First run', 2).click()
+  await editor.getByLabel('Value').pressSequentially('H2,')
+  await editor.getByLabel('Value').press('Enter')
+  await expect(cell('First run', 2).locator('.board-tag, .prop-chip')).toHaveText(['CO', 'H2'])
+  await expect.poll(() => saved(first)).toMatchObject({ Result: 'Passed', Gases: ['CO', 'H2'], Runs: 7, Due: '2026-03-09', Notes: 'warm up' })
+  // Escape leaves it as it was
+  await cell('First run', 5).click()
+  await editor.getByLabel('Value').fill('something else')
+  await editor.getByLabel('Value').press('Escape')
+  await expect(editor).toHaveCount(0)
+  await expect(cell('First run', 5)).toHaveText('warm up')
+  // with the keyboard, and for a property the page doesn't have yet
+  await report.getByRole('button', { name: 'Change Runs of “Second run”' }).press('Enter')
+  await editor.getByLabel('Value').fill('3')
+  await editor.getByLabel('Value').press('Enter')
+  await expect(cell('Second run', 3)).toHaveText('3')
+  await expect(report.getByRole('button', { name: 'Change Runs of “Second run”' })).toBeFocused()
+
+  // on to the next cell while the first is still being saved: both values are kept
+  await page.route('**/api/pages/*/properties', async (route) => {
+    if (route.request().method() === 'PUT') await new Promise((r) => setTimeout(r, 700))
+    await route.continue()
+  })
+  await cell('First run', 3).click()
+  await editor.getByLabel('Value').fill('8')
+  await cell('First run', 5).click()
+  await editor.getByLabel('Value').fill('cooled')
+  await expect(cell('First run', 3)).toHaveText('8')
+  await expect(editor.getByLabel('Value')).toHaveValue('cooled')
+  await expect(editor.getByLabel('Value')).toBeFocused()
+  await cell('First run', 3).click()
+  await editor.getByLabel('Value').fill('9')
+  await editor.getByLabel('Value').press('Tab')
+  await expect(editor).toHaveCount(0)
+  await expect.poll(() => saved(first)).toMatchObject({ Runs: 9, Notes: 'cooled' })
+  await page.unroute('**/api/pages/*/properties')
+  // a person who isn't picked yet doesn't replace the one there, and typing goes to the labels' input
+  await cell('First run', 6).locator('.cell-edit').click({ force: true })
+  await editor.getByRole('button', { name: 'Pick someone else' }).click()
+  await expect(editor.getByLabel('Search people')).toBeFocused()
+  await editor.getByLabel('Search people').fill('zzz')
+  await editor.getByLabel('Search people').press('Enter')
+  await expect(editor).toHaveCount(1)
+  await editor.getByLabel('Search people').press('Escape')
+  await cell('First run', 2).click()
+  await expect(editor.getByLabel('Value')).toBeFocused()
+  await page.keyboard.press('Escape')
+  expect((await saved(first)).Lead).toBeTruthy()
+
+  // a new page below the table, and one in a group
+  await report.getByRole('button', { name: 'New page' }).click()
+  await report.getByLabel('Title of the new page').fill('Third run')
+  await report.getByLabel('Title of the new page').press('Enter')
+  await expect(cell('Third run', 1)).toHaveText('')
+  await report.getByRole('tab', { name: 'By result' }).click()
+  const passed = report.locator('tbody').filter({ has: page.getByRole('button', { name: 'Passed', exact: true }) })
+  await passed.getByRole('button', { name: 'New page' }).click()
+  await report.getByLabel('Title of the new page').fill('Fourth run')
+  await report.getByLabel('Title of the new page').press('Enter')
+  await expect(passed.locator('.table-row td:first-child')).toHaveText(['First run', 'Fourth run', 'Second run'])
+  await ctx.close()
+
+  // who can't edit the pages can't change them here
+  const reader = await browser.newContext()
+  const other = await reader.newPage()
+  await other.goto(`/pages/${parent}`)
+  await expect(other.locator('.cell-edit')).toHaveCount(0)
+  await reader.close()
+})
+
 test('a table can be grouped by a property, with a section for each value that folds', async ({ browser }) => {
   const ctx = await browser.newContext({ storageState: ownerState })
   const headers = { 'x-wikicraft': '1' }
@@ -2425,7 +2546,7 @@ test('a table can be grouped by a property, with a section for each value that f
   const groups = report.locator('.macro-table tbody')
   const group = (name: string) => groups.filter({ has: page.getByRole('button', { name, exact: true }) })
   // in the view's order and colours, an empty group too, pages without a value last
-  await expect(groups.getByRole('button')).toHaveText(['To do', 'Doing', 'Done', 'No value'])
+  await expect(groups.locator('.table-group').getByRole('button')).toHaveText(['To do', 'Doing', 'Done', 'No value'])
   await expect(group('To do').locator('.table-group .board-tag')).toHaveAttribute('data-color', 'red')
   await expect(groups.locator('.board-count')).toHaveText(['1', '2', '0', '1'])
   await expect(group('Doing').locator('.table-row td:first-child')).toHaveText(['Fix the login', 'Write the notes'])
@@ -2455,7 +2576,7 @@ test('a table can be grouped by a property, with a section for each value that f
   await settings.getByLabel('Add a group').fill('Waiting')
   await settings.getByLabel('Add a group').press('Enter')
   await expect(group('Waiting').locator('.board-count')).toHaveText('0')
-  await expect(groups.getByRole('button')).toHaveText(['Doing', 'Dropped', 'To do', 'Waiting', 'No value'])
+  await expect(groups.locator('.table-group').getByRole('button')).toHaveText(['Doing', 'Dropped', 'To do', 'Waiting', 'No value'])
   await settings.getByLabel('Hide empty groups').check()
   await expect(group('Waiting')).toHaveCount(0)
 
@@ -2469,7 +2590,7 @@ test('a table can be grouped by a property, with a section for each value that f
   await settings.getByRole('button', { name: 'Group' }).click()
   await settings.getByLabel('Group by').selectOption('')
   await expect(report.locator('.table-group')).toHaveCount(0)
-  await expect(report.locator('tbody tr')).toHaveCount(5)
+  await expect(report.locator('tbody .table-row')).toHaveCount(5)
 
   // a group without a layout is a board, as before
   await page.keyboard.press('Escape')
@@ -2478,7 +2599,7 @@ test('a table can be grouped by a property, with a section for each value that f
 
   // values that are not in the saved order come before the pages without one
   await report.getByRole('tab', { name: 'Later values' }).click()
-  await expect(groups.getByRole('button')).toHaveText(['To do', 'Doing', 'Dropped', 'No value'])
+  await expect(groups.locator('.table-group').getByRole('button')).toHaveText(['To do', 'Doing', 'Dropped', 'No value'])
   await report.getByRole('tab', { name: 'All hidden' }).click()
   await expect(report).toContainText('No pages with matching properties.')
   await expect(report.locator('table')).toHaveCount(0)
@@ -2489,12 +2610,12 @@ test('a table can be grouped by a property, with a section for each value that f
   await settings.getByRole('button', { name: 'Group' }).click()
   await settings.getByLabel('Group by').selectOption('State')
   await settings.getByRole('button', { name: 'Back' }).click()
-  await group('Doing').getByRole('button').click()
+  await group('Doing').getByRole('button', { name: 'Doing', exact: true }).click()
   await expect(group('Doing').locator('.table-row')).toHaveCount(0)
   if (!(await settings.isVisible())) await report.getByRole('button', { name: 'View settings' }).click()
   await settings.getByRole('button', { name: 'Delete view' }).click()
   await expect(report.getByRole('tab', { name: 'By state' })).toHaveCount(0)
-  await expect(groups.getByRole('button')).toHaveText(['To do', 'Doing', 'Dropped', 'No value'])
+  await expect(groups.locator('.table-group').getByRole('button')).toHaveText(['To do', 'Doing', 'Dropped', 'No value'])
   await expect(group('Doing').locator('.table-row')).toHaveCount(2)
   await ctx.close()
 })
@@ -2517,7 +2638,7 @@ test('a column added to a board while its pages load keeps the other columns', a
   const page = await ctx.newPage()
   await page.goto(`/pages/${parent}`)
   const report = page.locator('[data-macro="detailssummary"]')
-  await expect(report.locator('tbody tr')).toHaveCount(2)
+  await expect(report.locator('tr.table-row')).toHaveCount(2)
   // a second view loads more pages: on a slow connection, the column is added before they are here
   let answer = () => {}
   const held = new Promise<void>((resolve) => { answer = resolve })
@@ -2567,7 +2688,7 @@ test('a report view with another filter does not show the pages of the view befo
   await page.route((url) => url.pathname === '/api/reports/properties' && !url.searchParams.has('where'), async (route) => { await held; await route.continue() })
   await page.goto(`/pages/${parent}`)
   const report = page.locator('[data-macro="detailssummary"]')
-  await expect(report.locator('tbody tr')).toHaveCount(1)
+  await expect(report.locator('tr.table-row')).toHaveCount(1)
   await report.getByRole('tab', { name: 'By phase' }).click()
   await expect(report.locator('.spinner')).toBeVisible()
   await expect(report.getByRole('region')).toHaveCount(0)
@@ -2577,9 +2698,9 @@ test('a report view with another filter does not show the pages of the view befo
   // a view with the same filter has its pages at once, and so has one that was open before
   await page.route('**/api/reports/properties?*', () => {})
   await report.getByRole('tab', { name: 'All' }).click()
-  await expect(report.locator('tbody tr')).toHaveCount(2)
+  await expect(report.locator('tr.table-row')).toHaveCount(2)
   await report.getByRole('tab', { name: 'Unfinished' }).click()
-  await expect(report.locator('tbody tr')).toHaveCount(1)
+  await expect(report.locator('tr.table-row')).toHaveCount(1)
   await page.unrouteAll({ behavior: 'ignoreErrors' })
   await ctx.close()
 })
@@ -2627,7 +2748,7 @@ test('properties report: cards only move for people who may edit the page, and a
   // the settings show the labels and spaces of the query, and changing one keeps the other
   const editor = await ctx.newPage()
   await editor.goto(`/pages/${imported}`)
-  const rows = editor.locator('[data-macro="detailssummary"] tbody tr')
+  const rows = editor.locator('[data-macro="detailssummary"] tr.table-row')
   await expect(rows).toHaveText([/Open to all/])
   await expect(editor.locator('.ProseMirror[contenteditable="true"]')).toBeVisible({ timeout: 20_000 })
   await editor.getByRole('button', { name: 'View settings' }).click()

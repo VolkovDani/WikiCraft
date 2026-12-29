@@ -6,11 +6,12 @@ import { t as tr } from '../i18n'
 import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate } from 'react-router-dom'
-import { ArrowLeft, ArrowUpDown, CalendarRange, CheckSquare, ChevronRight, CircleDot, Clock, Columns3, Download, ExternalLink, Eye, EyeOff, FilePlus2, FileText, GripVertical, List, ListFilter, ListTree, Milestone, MoreHorizontal, Paperclip, Plus, Puzzle, Search, SlidersHorizontal, Table2, Tag, Trash2, X } from 'lucide-react'
+import { createPortal } from 'react-dom'
+import { ArrowLeft, ArrowUpDown, CalendarRange, CheckSquare, ChevronRight, CircleDot, Clock, Columns3, Download, ExternalLink, Eye, EyeOff, FilePlus2, FileText, GripVertical, List, ListFilter, ListTree, Milestone, MoreHorizontal, Paperclip, Pencil, Plus, Puzzle, Search, SlidersHorizontal, Table2, Tag, Trash2, X } from 'lucide-react'
 import TemplatePicker from '../components/TemplatePicker'
 import { useToast } from '../ui'
-import { api, formatBytes, formatDate, formatDateOnly, type Attachment, type Page, type PageProperty } from '../api'
-import { PropertyValue } from '../components/PageProperties'
+import { api, formatBytes, formatDate, formatDateOnly, type Attachment, type Page, type PageProperty, type PropertyData, type PropertyType } from '../api'
+import { PropertyValue, ValueInput } from '../components/PageProperties'
 import { LineIcon, parseSymbol } from '../icons'
 import { TableScrollbar } from './TableScrollbar'
 
@@ -213,6 +214,48 @@ function withColumn(columns: BoardColumn[], column: BoardColumn) {
   return [...columns.slice(0, end), column, ...columns.slice(end)]
 }
 
+/** The type the pages of a report give a property. */
+const typeOf = (rows: ReportRow[], col: string) => rows.map((r) => find(r.values, col)?.type).find(Boolean)
+
+/** What is being saved, by page. */
+const saving = new Map<string, Promise<void>>()
+
+/** Sets one property of a page; its others stay as they are. One after the other for each page:
+ *  all its properties are saved together, and a second change would undo the first. */
+function setProperty(id: string, key: string, type: PropertyType, value: PropertyData) {
+  const set = async () => {
+    const { properties } = await api.get<{ properties: PageProperty[] }>(`/pages/${id}/properties`)
+    const next = properties.map((p) => ({ key: p.key, type: p.type, value: same(p.key, key) ? value : p.value }))
+    if (!next.some((p) => same(p.key, key))) next.push({ key, type, value })
+    await api.put(`/pages/${id}/properties`, { properties: next })
+  }
+  const done = (saving.get(id) ?? Promise.resolve()).catch(() => {}).then(set)
+  saving.set(id, done)
+  const forget = () => { if (saving.get(id) === done) saving.delete(id) }
+  done.then(forget, forget)
+  return done
+}
+
+/** Adds a page below `under`. A report lists only pages with properties, so it gets some, if empty. */
+async function addPage(under: Page, title: string, properties: { key: string; type: PropertyType; value: PropertyData }[]) {
+  const { id } = await api.post<{ id: string }>('/pages', { spaceKey: under.spaceKey, title, parentId: under.id })
+  await api.put(`/pages/${id}/properties`, { properties })
+}
+
+/** The place for the title of a page to add. */
+function NewPageInput({ onAdd, onClose }: { onAdd: (title: string) => void; onClose: () => void }) {
+  return (
+    <input
+      className="input"
+      autoFocus
+      aria-label={tr('Title of the new page')}
+      placeholder={tr('Title')}
+      onKeyDown={(e) => { e.stopPropagation(); if (e.key === 'Enter') { e.preventDefault(); onAdd(e.currentTarget.value) } else if (e.key === 'Escape') onClose() }}
+      onBlur={onClose}
+    />
+  )
+}
+
 /** The board's columns: `first` (each may end in `:colour`), then the other values in use. */
 function boardColumns(rows: ReportRow[], group: string, first: string[]) {
   let columns: BoardColumn[] = first.map((f) => {
@@ -317,10 +360,7 @@ function PropertiesBoard({ rows, group, first, hidden, hideEmpty, fields, colors
     const value = list && to ? [...valuesOf(row, group, list).filter((v) => v && !same(v, from) && !same(v, to)), to].join(', ') : to || null
     const type = rows.map((r) => find(r.values, group)?.type).find(canHoldLabel) ?? 'select'
     try {
-      const { properties } = await api.get<{ properties: PageProperty[] }>(`/pages/${id}/properties`)
-      const next = properties.map((p) => ({ key: p.key, type: p.type, value: same(p.key, group) ? value : p.value }))
-      if (!next.some((p) => same(p.key, group))) next.push({ key: group, type, value })
-      await api.put(`/pages/${id}/properties`, { properties: next })
+      await setProperty(id, group, type, value)
       qc.invalidateQueries({ queryKey: ['page', id] })
     } catch (e) {
       toast(e instanceof Error ? e.message : tr('error'))
@@ -331,9 +371,8 @@ function PropertiesBoard({ rows, group, first, hidden, hideEmpty, fields, colors
     setAdding(null)
     if (!title.trim() || !addUnder) return
     try {
-      const { id } = await api.post<{ id: string }>('/pages', { spaceKey: addUnder.spaceKey, title: title.trim(), parentId: addUnder.id })
       const type = rows.map((r) => find(r.values, group)?.type).find(canHoldLabel) ?? 'select'
-      await api.put(`/pages/${id}/properties`, { properties: [{ key: group, type, value: value || null }] })
+      await addPage(addUnder, title.trim(), [{ key: group, type, value: value || null }])
       qc.invalidateQueries({ queryKey: ['tree'] })
     } catch (e) {
       toast(e instanceof Error ? e.message : tr('error'))
@@ -386,14 +425,7 @@ function PropertiesBoard({ rows, group, first, hidden, hideEmpty, fields, colors
               </div>
             ))}
             {addUnder && name && (adding === name ? (
-              <input
-                className="input"
-                autoFocus
-                aria-label={tr('Title of the new page')}
-                placeholder={tr('Title')}
-                onKeyDown={(e) => { e.stopPropagation(); if (e.key === 'Enter') { e.preventDefault(); void add(e.currentTarget.value, name) } else if (e.key === 'Escape') setAdding(null) }}
-                onBlur={() => setAdding(null)}
-              />
+              <NewPageInput onAdd={(title) => void add(title, name)} onClose={() => setAdding(null)} />
             ) : (
               <button className="board-add" onClick={() => setAdding(name)}><Plus size={14} aria-hidden="true" /> {tr('New page')}</button>
             ))}
@@ -404,9 +436,108 @@ function PropertiesBoard({ rows, group, first, hidden, hideEmpty, fields, colors
   )
 }
 
+/** Changes a property in the cell of a report. Enter, Tab and a click elsewhere save, Escape
+ *  doesn't. It is outside the table, which would cut it off where it scrolls. */
+function CellEditor({ cell, name, type, initial, suggestions, colorOf, onSave, onClose }: { cell: HTMLElement; name: string; type: PropertyType; initial?: PageProperty; suggestions: string[]; colorOf: (label: string) => string; onSave: (value: PropertyData) => Promise<boolean>; onClose: () => void }) {
+  const box = useRef<HTMLDivElement>(null)
+  const [value, setValue] = useState<PropertyData>(initial?.value ?? null)
+  const [label, setLabel] = useState(initial?.label ?? null)
+  const [place, setPlace] = useState(() => cell.getBoundingClientRect())
+  const busy = useRef(false)
+  const refused = useRef<PropertyData | undefined>(undefined)
+  const save = async (v: PropertyData, leaving = false) => {
+    if (busy.current) return
+    const input = box.current?.querySelector('input')
+    // half a number or date, or a name nobody was picked for: no value to save
+    if (input?.validity.badInput || (v === null && (type === 'user' || type === 'page') && input?.value.trim())) {
+      if (leaving) onClose()
+      return
+    }
+    const next = v === '' || (Array.isArray(v) && !v.length) ? null : v
+    if (String(next ?? '') === String(initial?.value ?? '') || (leaving && refused.current === next)) return onClose()
+    busy.current = true
+    if (await onSave(next)) onClose()
+    else refused.current = next
+    busy.current = false
+  }
+  const now = useRef({ leave: () => {}, close: onClose })
+  now.current = { leave: () => void save(value, true), close: onClose }
+  const focus = () => (box.current?.querySelector<HTMLElement>('input, textarea') ?? box.current?.querySelector('button'))?.focus({ preventScroll: true })
+  useEffect(() => {
+    const away = (e: PointerEvent) => { if (!box.current?.contains(e.target as Node)) now.current.leave() }
+    // on the document: the focus is lost when the button that had it goes away
+    const key = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      e.stopPropagation()
+      now.current.close()
+    }
+    const move = () => { if (cell.isConnected) setPlace(cell.getBoundingClientRect()) }
+    document.addEventListener('pointerdown', away, true)
+    document.addEventListener('keydown', key, true)
+    window.addEventListener('scroll', move, true)
+    window.addEventListener('resize', move)
+    return () => {
+      document.removeEventListener('pointerdown', away, true)
+      document.removeEventListener('keydown', key, true)
+      window.removeEventListener('scroll', move, true)
+      window.removeEventListener('resize', move)
+    }
+  }, [cell])
+  // at first, and when a person or page was taken out
+  useEffect(() => {
+    if (!box.current?.contains(document.activeElement)) focus()
+  }, [value])
+  const width = Math.min(Math.max(place.width, 240), window.innerWidth - 16)
+  const left = document.documentElement.dir === 'rtl' ? place.right - width : place.left
+  const above = place.top > window.innerHeight * 0.6
+  const top = Math.max(8, place.top)
+  return createPortal(
+    <div
+      ref={box}
+      className="cell-editor card"
+      role="dialog"
+      aria-label={name}
+      style={{
+        width,
+        left: Math.max(8, Math.min(left, window.innerWidth - width - 8)),
+        ...(above ? { bottom: Math.max(8, window.innerHeight - place.bottom), maxHeight: '60vh' } : { top, maxHeight: window.innerHeight - top - 8 }),
+      }}
+      onKeyDown={(e) => {
+        e.stopPropagation()
+        const stops = [...e.currentTarget.querySelectorAll<HTMLElement>('input, textarea, button, a')]
+        if (e.key === 'Tab' ? e.target === stops.at(e.shiftKey ? 0 : -1) : e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && !(e.target as Element).closest('button, a')) {
+          e.preventDefault()
+          void save(value, e.key === 'Tab')
+        }
+      }}
+    >
+      <ValueInput
+        type={type}
+        value={value}
+        label={label}
+        suggestions={suggestions}
+        onChange={(v, l) => { setValue(v); setLabel(l ?? null) }}
+        onPick={(v) => void save(v)}
+        colorOf={colorOf}
+      />
+    </div>,
+    document.body,
+  )
+}
+
+/** A click in the cell is not for the editor around the report, which would select the report. (It
+ *  listens to the page itself, so React's own events come too late.) */
+function keepSelection(cell: HTMLElement | null) {
+  if (cell) cell.onmousedown = (e) => e.stopPropagation()
+}
+
 /** A properties report as a table. With a `group` it has a section for each value, which folds;
  *  what a reader folds is remembered in the browser under `memory`. */
-function PropertiesTable({ rows, columns, title, group, groups, colors, memory }: { rows: ReportRow[]; columns: string[]; title: string; group: string; groups: ReturnType<typeof groupRows>; colors: LabelColors; memory?: string }) {
+function PropertiesTable({ rows, columns, title, group, groups, colors, memory, addUnder }: { rows: ReportRow[]; columns: string[]; title: string; group: string; groups: ReturnType<typeof groupRows>; colors: LabelColors; memory?: string; addUnder?: Page }) {
+  const qc = useQueryClient()
+  const toast = useToast()
+  const [editing, setEditing] = useState<{ row: ReportRow; col: string; cell: HTMLElement } | null>(null)
+  const [adding, setAdding] = useState<string | null>(null)
   const [closed, setClosed] = useState<string[]>(() => {
     try {
       return JSON.parse((memory && localStorage.getItem(memory)) || '[]') as string[]
@@ -421,13 +552,80 @@ function PropertiesTable({ rows, columns, title, group, groups, colors, memory }
     if (memory) localStorage.setItem(memory, JSON.stringify(next))
   }
   const lists = new Set(columns.filter((c) => isList(rows, c)))
+  // a value from a table in the page itself is changed there
+  const editable = (r: ReportRow, c: string) => !!r.canEdit && (!!find(r.values, c) || find(r.properties, c) === undefined)
+  const edit = (row: ReportRow, col: string, cell: HTMLElement) => setEditing({ row, col, cell })
+  const current = useRef(editing)
+  current.current = editing
+  const close = () => {
+    // another cell can be open by the time this one is saved
+    if (current.current !== editing) return
+    // back to the cell, unless the reader went elsewhere
+    if (!document.activeElement || document.activeElement === document.body || document.activeElement.closest('.cell-editor')) editing?.cell.querySelector<HTMLElement>('.cell-edit')?.focus()
+    setEditing(null)
+  }
+  const used = (c: string) => [...new Set(rows.flatMap((r) => valuesOf(r, c, lists.has(c))).filter(Boolean))].sort((a, b) => a.localeCompare(b))
+  const run = async (work: () => Promise<void>) => {
+    try {
+      await work()
+      return true
+    } catch (e) {
+      toast(e instanceof Error ? e.message : tr('error'))
+      return false
+    } finally {
+      await qc.invalidateQueries({ queryKey: ['report-props'] })
+    }
+  }
+  const save = (row: ReportRow, col: string, value: PropertyData) => run(async () => {
+    await setProperty(row.page.id, col, typeOf(rows, col) ?? 'text', value)
+    qc.invalidateQueries({ queryKey: ['page', row.page.id] })
+  })
+  const add = (name: string, value: string) => {
+    setAdding(null)
+    if (!name.trim() || !addUnder) return
+    const empty = columns.map((key) => ({ key, type: typeOf(rows, key) ?? 'text', value: null }))
+    void run(async () => {
+      try {
+        await addPage(addUnder, name.trim(), group ? [{ key: group, type: typeOf(rows, group) ?? 'select', value: value || null }, ...empty] : empty)
+      } finally {
+        qc.invalidateQueries({ queryKey: ['tree'] })
+      }
+    })
+  }
+  // people and linked pages have no value that a group's name could give a new page
+  const canAdd = (value: string) => !!addUnder && (!value || canHoldLabel(typeOf(rows, group) ?? 'select'))
+  const addLine = (value: string) => canAdd(value) && (
+    <tr className="table-add">
+      <td colSpan={columns.length + 1}>
+        {adding === value ? (
+          <NewPageInput onAdd={(name) => add(name, value)} onClose={() => setAdding(null)} />
+        ) : (
+          <button className="board-add" onClick={() => setAdding(value)}><Plus size={14} aria-hidden="true" /> {tr('New page')}</button>
+        )}
+      </td>
+    </tr>
+  )
   const line = (r: ReportRow) => (
     <tr key={r.page.id} className="table-row">
       <td><Link to={`/pages/${r.page.id}`}>{r.page.title}</Link></td>
-      {columns.map((c) => <td key={c}><ReportValue row={r} col={c} list={lists.has(c)} colors={colors} /></td>)}
+      {columns.map((c) => !editable(r, c) ? <td key={c}><ReportValue row={r} col={c} list={lists.has(c)} colors={colors} /></td> : (
+        <td
+          key={c}
+          className="cell-editable"
+          ref={keepSelection}
+          onClick={(e) => {
+            // not for a link in the cell, or when text in it was selected
+            if (!(e.target as Element).closest('a, button') && window.getSelection()?.isCollapsed !== false) edit(r, c, e.currentTarget)
+          }}
+        >
+          <ReportValue row={r} col={c} list={lists.has(c)} colors={colors} />
+          <button className="cell-edit" title={tr('Change')} aria-label={tr('Change {property} of “{title}”', { property: c, title: r.page.title })} onClick={(e) => edit(r, c, e.currentTarget.parentElement!)}><Pencil size={13} aria-hidden="true" /></button>
+        </td>
+      ))}
     </tr>
   )
   return (
+    <>
     <WideTable columns={columns.length + 1}>
       <thead>
         <tr>
@@ -437,7 +635,7 @@ function PropertiesTable({ rows, columns, title, group, groups, colors, memory }
           ))}
         </tr>
       </thead>
-      {!group ? <tbody>{rows.map(line)}</tbody> : groups.map((g) => {
+      {!group ? <tbody>{rows.map(line)}{addLine('')}</tbody> : groups.map((g) => {
         const open = !closed.includes(key(g.name))
         return (
           <tbody key={g.name}>
@@ -450,10 +648,25 @@ function PropertiesTable({ rows, columns, title, group, groups, colors, memory }
               </th>
             </tr>
             {open && g.rows.map(line)}
+            {open && addLine(g.name)}
           </tbody>
         )
       })}
     </WideTable>
+    {editing && (
+      <CellEditor
+        key={`${editing.row.page.id} ${editing.col}`}
+        cell={editing.cell}
+        name={tr('Change {property} of “{title}”', { property: editing.col, title: editing.row.page.title })}
+        type={find(editing.row.values, editing.col)?.type ?? typeOf(rows, editing.col) ?? 'text'}
+        initial={find(editing.row.values, editing.col)}
+        suggestions={used(editing.col)}
+        colorOf={(label) => colors(editing.col, label) ?? boardColor(label)}
+        onSave={(value) => save(editing.row, editing.col, value)}
+        onClose={close}
+      />
+    )}
+    </>
   )
 }
 
@@ -610,7 +823,7 @@ function PropertiesReport({ id, params, page, onParams }: { id?: string; params:
         <div className="faint small">{tr('No label, space or filter in this report.')}</div>
       ) : q.data?.otherFilter ? (
         <div className="spinner" />
-      ) : rows.length === 0 && !(group && view.groupValues && q.data) ? (
+      ) : rows.length === 0 && !(group && view.groupValues && q.data) && !(onParams && parent && !where && !group && headings.length && q.data) ? (
         <Empty q={q} text={spec.labels.length ? tr('No pages with page properties and this label.') : tr('No pages with matching properties.')} />
       ) : isBoard(view) ? (
         <PropertiesBoard
@@ -637,6 +850,7 @@ function PropertiesReport({ id, params, page, onParams }: { id?: string; params:
           groups={groups}
           colors={colors}
           memory={id && `wc-closed-${id}-${viewName(view)}`}
+          addUnder={onParams && parent ? page : undefined}
         />
       )}
     </>
