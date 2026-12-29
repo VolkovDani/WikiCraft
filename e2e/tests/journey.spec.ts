@@ -2716,6 +2716,87 @@ test('the page of a row or card opens beside the report', async ({ browser }) =>
   await ctx.close()
 })
 
+test('the preview beside a report gets the width that is dragged, and keeps it', async ({ browser }) => {
+  const ctx = await browser.newContext({ storageState: ownerState, viewport: { width: 1280, height: 800 } })
+  const page = await ctx.newPage()
+  const headers = { 'x-wikicraft': '1' }
+  const create = async (title: string, parentId?: string) => {
+    const r = await ctx.request.post('/api/pages', { headers, data: { spaceKey: 'PRODUCT', title, markdown: `Text of ${title}`, parentId } })
+    expect(r.status()).toBe(201)
+    return (await r.json()).id as string
+  }
+  const parent = await create('Width tasks')
+  const task = await create('Width one', parent)
+  await ctx.request.put(`/api/pages/${task}/properties`, { headers, data: { properties: [{ key: 'Stage', type: 'text', value: 'Early' }] } })
+  const report = { type: 'macro', attrs: { name: 'detailssummary', params: { parent: '@self', views: JSON.stringify([{ name: 'List', openIn: 'side' }]) } } }
+  await ctx.request.put(`/api/pages/${parent}/content`, { headers, data: { content: { type: 'doc', content: [report, { type: 'paragraph' }] } } })
+  await page.goto(`/pages/${parent}`)
+  const preview = page.locator('.page-preview')
+  const edge = page.getByRole('separator', { name: 'Preview width' })
+  const width = async () => Math.round((await preview.boundingBox())!.width)
+  const open = async () => {
+    await page.locator('tr.table-row').getByRole('link', { name: 'Width one' }).click()
+    await expect(preview).toContainText('Text of Width one')
+  }
+  await open()
+  const standard = await width()
+  expect(standard).toBe(Math.round(1280 * 0.48))
+  const drag = async (to: number) => {
+    const box = (await edge.boundingBox())!
+    await page.mouse.move(box.x + box.width / 2, 400)
+    await page.mouse.down()
+    await page.mouse.move(to, 400, { steps: 5 })
+    await page.mouse.up()
+  }
+  await drag(480)
+  await expect.poll(width).toBe(800)
+  // not narrower than can be read
+  await drag(1200)
+  await expect.poll(width).toBe(360)
+  await edge.focus()
+  await page.keyboard.press('ArrowLeft')
+  await expect.poll(width).toBe(376)
+  await expect(edge).toHaveAttribute('aria-valuenow', '376')
+  // the next preview has it too, also after a reload; the window in the centre has its own width
+  await page.reload()
+  await open()
+  expect(await width()).toBe(376)
+  await preview.getByRole('button', { name: 'Show in the centre' }).click()
+  await expect(edge).toHaveCount(0)
+  expect(await width()).toBe(860)
+  await preview.getByRole('button', { name: 'Show beside the page' }).click()
+  await expect.poll(width).toBe(376)
+  // in a smaller window it leaves some of the page, and is back in the larger one
+  await drag(20)
+  await expect.poll(width).toBe(1178)
+  await page.setViewportSize({ width: 1000, height: 800 })
+  await expect.poll(width).toBe(920)
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await expect.poll(width).toBe(1178)
+  // a drag in the smaller window starts from the width it has there
+  await page.setViewportSize({ width: 1000, height: 800 })
+  await expect.poll(width).toBe(920)
+  await drag(300)
+  await expect.poll(async () => Math.abs((await width()) - 700)).toBeLessThan(3)
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await expect(edge).toHaveAttribute('aria-valuemax', '1178')
+  await edge.dblclick()
+  await expect.poll(width).toBe(standard)
+
+  // the navigation is resized the same way
+  await page.keyboard.press('Escape')
+  await expect(preview).toHaveCount(0)
+  const sidebar = page.locator('#navigation-sidebar')
+  const side = page.getByRole('separator', { name: 'Navigation sidebar width' })
+  const before = Math.round((await sidebar.boundingBox())!.width)
+  await side.focus()
+  await page.keyboard.press('ArrowRight')
+  await expect.poll(async () => Math.round((await sidebar.boundingBox())!.width)).toBe(before + 16)
+  await side.dblclick()
+  await expect.poll(async () => Math.round((await sidebar.boundingBox())!.width)).toBe(280)
+  await ctx.close()
+})
+
 test('a view can open its pages at the side or in the centre with a click on the name', async ({ browser }) => {
   const ctx = await browser.newContext({ storageState: ownerState })
   const page = await ctx.newPage()
