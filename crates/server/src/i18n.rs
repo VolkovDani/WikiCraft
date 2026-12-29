@@ -109,7 +109,7 @@ pub fn tr_n(lang: &str, key: &str, count: i64, vars: &[(&str, &str)]) -> String 
 pub fn date(lang: &str, d: chrono::NaiveDate, long: bool) -> String {
     use chrono::Datelike;
     let lang = if lang == "de-x-sie" { "de" } else { lang };
-    const MONTHS: [(&str, [&str; 12], [&str; 12]); 4] = [
+    const MONTHS: [(&str, [&str; 12], [&str; 12]); 5] = [
         (
             "en",
             ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
