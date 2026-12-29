@@ -7,7 +7,7 @@ import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate } from 'react-router-dom'
 import { createPortal } from 'react-dom'
-import { ArrowLeft, ArrowUpDown, CalendarRange, CheckSquare, ChevronRight, CircleDot, Clock, Columns3, Download, ExternalLink, Eye, EyeOff, FilePlus2, FileText, GripVertical, List, ListFilter, ListTree, Milestone, MoreHorizontal, PanelRight, Paperclip, Pencil, Plus, Puzzle, Search, SlidersHorizontal, Table2, Tag, Trash2, X } from 'lucide-react'
+import { ArrowLeft, ArrowUpDown, CalendarRange, Check, CheckSquare, ChevronRight, CircleDot, Clock, Columns3, Download, ExternalLink, Eye, EyeOff, FilePlus2, FileText, GripVertical, List, ListFilter, ListTree, Milestone, MoreHorizontal, PanelRight, Paperclip, Pencil, Plus, Puzzle, Search, SlidersHorizontal, Table2, Tag, Trash2, X } from 'lucide-react'
 import TemplatePicker from '../components/TemplatePicker'
 import { useToast } from '../ui'
 import { api, formatBytes, formatDate, formatDateOnly, type Attachment, type Page, type PageProperty, type PropertyData, type PropertyType } from '../api'
@@ -315,7 +315,7 @@ function WideTable({ columns, children }: { columns: number; children: React.Rea
 /** A properties report as a board: a column for each value of the property `group`. Moving a
  *  card to another column gives its page that value. `first` orders the columns and can give
  *  them a colour (`Done:green`). */
-function PropertiesBoard({ rows, group, first, hidden, hideEmpty, fields, colors, addUnder, onColumns, onPreview, queryKey }: { rows: ReportRow[]; group: string; first: string[]; hidden: string[]; hideEmpty: boolean; fields: string[]; colors: LabelColors; addUnder?: Page; onColumns?: (columns: BoardColumn[]) => void; onPreview: (page: ReportRow['page']) => void; queryKey: unknown[] }) {
+function PropertiesBoard({ rows, group, first, hidden, hideEmpty, fields, colors, addUnder, onColumns, direct, onPreview, queryKey }: { rows: ReportRow[]; group: string; first: string[]; hidden: string[]; hideEmpty: boolean; fields: string[]; colors: LabelColors; addUnder?: Page; onColumns?: (columns: BoardColumn[]) => void; direct: boolean; onPreview: (page: ReportRow['page']) => void; queryKey: unknown[] }) {
   const qc = useQueryClient()
   const toast = useToast()
   const [over, setOver] = useState<string | null>(null)
@@ -392,11 +392,10 @@ function PropertiesBoard({ rows, group, first, hidden, hideEmpty, fields, colors
                 onDragStart={(e) => { e.stopPropagation(); e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', r.page.title); setDragged({ id: r.page.id, from: name }) }}
                 onDragEnd={() => { setDragged(null); setOver(null) }}
               >
-                <Link className="board-title" to={`/pages/${r.page.id}`} draggable={false}>
+                <PageLink className="board-title" draggable={false} page={r.page} direct={direct} onOpen={onPreview}>
                   {parseSymbol(r.page.icon) ? <LineIcon group="symbols" name={parseSymbol(r.page.icon)!.name} size={15} /> : <FileText size={15} aria-hidden="true" />}
                   <span>{r.page.title}</span>
-                </Link>
-                <PreviewButton page={r.page} onOpen={onPreview} />
+                </PageLink>
                 {fields.filter((f) => !same(f, group) && find(r.properties, f)).map((f) => (
                   <div key={f} className="board-field" title={f} aria-label={`${f}: ${find(r.properties, f)}`} role="group"><ReportValue row={r} col={f} list={lists.has(f)} short colors={colors} /></div>
                 ))}
@@ -425,9 +424,20 @@ function PropertiesBoard({ rows, group, first, hidden, hideEmpty, fields, colors
 // not at once: it shows pages, which have reports
 const PagePreview = lazy(() => import('../components/PagePreview'))
 
-/** Opens the page of a row or card beside this one. */
-function PreviewButton({ page, onOpen }: { page: ReportRow['page']; onOpen: (page: ReportRow['page']) => void }) {
-  return <button className="preview-btn" title={tr('Open beside this page')} aria-label={tr('Open “{title}” beside this page', { title: page.title })} onClick={() => onOpen(page)}><PanelRight size={14} aria-hidden="true" /></button>
+/** The name of a row or card. It leads to the page, with a button that opens it beside this one, or
+ *  opens it over this one itself (`direct`). */
+function PageLink({ page, direct, onOpen, children, ...rest }: { page: ReportRow['page']; direct: boolean; onOpen: (page: ReportRow['page']) => void; className?: string; draggable?: boolean; children: React.ReactNode }) {
+  const open = (e: React.MouseEvent) => {
+    // there is no room over a preview or in a small window
+    if (e.currentTarget.closest('.page-preview') || window.matchMedia('(max-width: 800px)').matches) return
+    e.stopPropagation() // the editor follows the links in it, in this tab
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return // the browser's: a new tab or window
+    e.preventDefault()
+    onOpen(page)
+  }
+  const link = <Link {...rest} to={`/pages/${page.id}`} onClick={direct ? open : undefined}>{children}</Link>
+  if (direct) return link
+  return <>{link}<button className="preview-btn" title={tr('Open beside this page')} aria-label={tr('Open “{title}” beside this page', { title: page.title })} onClick={() => onOpen(page)}><PanelRight size={14} aria-hidden="true" /></button></>
 }
 
 /** Changes a property in the cell of a report. Enter, Tab and a click elsewhere save, Escape
@@ -527,7 +537,7 @@ function keepSelection(cell: HTMLElement | null) {
 
 /** A properties report as a table. With a `group` it has a section for each value, which folds;
  *  what a reader folds is remembered in the browser under `memory`. */
-function PropertiesTable({ rows, columns, title, group, groups, colors, memory, addUnder, onPreview }: { rows: ReportRow[]; columns: string[]; title: string; group: string; groups: ReturnType<typeof groupRows>; colors: LabelColors; memory?: string; addUnder?: Page; onPreview: (page: ReportRow['page']) => void }) {
+function PropertiesTable({ rows, columns, title, group, groups, colors, memory, addUnder, direct, onPreview }: { rows: ReportRow[]; columns: string[]; title: string; group: string; groups: ReturnType<typeof groupRows>; colors: LabelColors; memory?: string; addUnder?: Page; direct: boolean; onPreview: (page: ReportRow['page']) => void }) {
   const qc = useQueryClient()
   const toast = useToast()
   const [editing, setEditing] = useState<{ row: ReportRow; col: string; cell: HTMLElement } | null>(null)
@@ -601,7 +611,7 @@ function PropertiesTable({ rows, columns, title, group, groups, colors, memory, 
   )
   const line = (r: ReportRow) => (
     <tr key={r.page.id} className="table-row">
-      <td className="cell-title" ref={keepSelection}><Link to={`/pages/${r.page.id}`}>{r.page.title}</Link><PreviewButton page={r.page} onOpen={onPreview} /></td>
+      <td className="cell-title" ref={keepSelection}><PageLink page={r.page} direct={direct} onOpen={onPreview}>{r.page.title}</PageLink></td>
       {columns.map((c) => !editable(r, c) ? <td key={c}><ReportValue row={r} col={c} list={lists.has(c)} colors={colors} /></td> : (
         <td
           key={c}
@@ -665,7 +675,7 @@ function PropertiesTable({ rows, columns, title, group, groups, colors, memory, 
 }
 
 /** What a view of a properties report sets; the rest (labels, spaces, parent) is shared by all. */
-const VIEW_KEYS = ['headings', 'where', 'sortBy', 'reverseSort', 'layout', 'group', 'groupValues', 'groupHidden', 'hideEmpty']
+const VIEW_KEYS = ['headings', 'where', 'sortBy', 'reverseSort', 'layout', 'group', 'groupValues', 'groupHidden', 'hideEmpty', 'openIn']
 
 /** A view with a `group` is a board, unless its layout is a table (with a section for each value). */
 const isBoard = (v: Params) => !!v.group && v.layout !== 'table'
@@ -716,8 +726,16 @@ function PropertiesReport({ id, params, page, onParams }: { id?: string; params:
   const enabled = params.parent === '@self' ? !!parent : spec.labels.length > 0 || !!where || spec.spaces.length > 0
   const [menu, setMenu] = useState<'' | 'add' | 'settings'>('')
   const [preview, setPreviewed] = useState<ReportRow['page'] | null>(null)
+  // where the names of rows and cards open their pages: '' is the page itself
+  const openIn = view.openIn === 'side' || view.openIn === 'center' ? view.openIn : ''
+  // of the open preview: the reader can move it, and it stays there when the view or its setting changes
+  const [center, setCenter] = useState(false)
   const opener = useRef<Element | null>(null)
-  const setPreview = (page: ReportRow['page']) => { opener.current = document.activeElement; setPreviewed(page) }
+  const setPreview = (page: ReportRow['page']) => {
+    opener.current = document.activeElement
+    if (!preview) setCenter(openIn === 'center')
+    setPreviewed(page)
+  }
   const closePreview = () => {
     // back to the row, when the keyboard was in the preview
     if (!document.activeElement || document.activeElement === document.body || document.activeElement.closest('.page-preview')) (opener.current as HTMLElement | null)?.focus({ preventScroll: true })
@@ -838,6 +856,7 @@ function PropertiesReport({ id, params, page, onParams }: { id?: string; params:
           colors={colors}
           addUnder={onParams && parent ? page : undefined}
           onColumns={onParams ? (c) => change({ groupValues: columnParam(c) }) : undefined}
+          direct={!!openIn}
           onPreview={setPreview}
           queryKey={queryKey}
         />
@@ -854,10 +873,11 @@ function PropertiesReport({ id, params, page, onParams }: { id?: string; params:
           colors={colors}
           memory={id && `wc-closed-${id}-${viewName(view)}`}
           addUnder={onParams && parent ? page : undefined}
+          direct={!!openIn}
           onPreview={setPreview}
         />
       )}
-      {preview && <Suspense fallback={null}><PagePreview pageId={preview.id} title={preview.title} onClose={closePreview} /></Suspense>}
+      {preview && <Suspense fallback={null}><PagePreview pageId={preview.id} title={preview.title} center={center} onCenter={setCenter} onClose={closePreview} /></Suspense>}
     </>
   )
 }
@@ -921,7 +941,7 @@ const OPERATORS: Record<string, string> = { '=': tr('is'), '!=': tr('is not'), '
 
 /** The settings of a view, as a menu: every change shows at once. */
 function ViewSettings({ view, source, known, rows, onChange, onSource, onRemove }: { view: Params; source: Params; known: string[]; rows: ReportRow[]; onChange: (patch: Params) => void; onSource: (patch: Params) => void; onRemove?: () => void }) {
-  const [panel, setPanel] = useState<'' | 'fields' | 'group' | 'filter' | 'sort' | 'source'>('')
+  const [panel, setPanel] = useState<'' | 'fields' | 'group' | 'filter' | 'sort' | 'source' | 'open'>('')
   const [extra, setExtra] = useState('')
   const [cond, setCond] = useState({ key: '', op: '=', value: '' })
   const group = view.group ?? ''
@@ -958,7 +978,9 @@ function ViewSettings({ view, source, known, rows, onChange, onSource, onRemove 
   const row = (to: typeof panel, icon: React.ReactNode, label: string, value: string) => (
     <button className="menu-item" onClick={() => setPanel(to)}>{icon}<span className="spacer">{label}</span><span className="view-menu-value">{value}</span><ChevronRight size={14} className="faint" /></button>
   )
-  const titles = { fields: tr('Properties'), group: tr('Group'), filter: tr('Filter'), sort: tr('Sort'), source: tr('Pages') }
+  const titles = { fields: tr('Properties'), group: tr('Group'), filter: tr('Filter'), sort: tr('Sort'), source: tr('Pages'), open: tr('Open pages') }
+  const places = [['', tr('As a page')], ['side', tr('Beside this page')], ['center', tr('In the centre')]]
+  const place = places.find(([to]) => to === view.openIn) ?? places[0]
   if (!panel) {
     return (
       <>
@@ -972,6 +994,7 @@ function ViewSettings({ view, source, known, rows, onChange, onSource, onRemove 
         {row('filter', <ListFilter size={15} />, titles.filter, filters.length ? String(filters.length) : '')}
         {row('sort', <ArrowUpDown size={15} />, titles.sort, view.sortBy ?? '')}
         {row('source', <FileText size={15} />, titles.source, source.parent === '@self' ? tr('Below this page') : source.labels || (source.spaces === '@all' ? tr('All spaces') : ''))}
+        {row('open', <PanelRight size={15} />, titles.open, place[1])}
         {onRemove && <><div className="menu-sep" /><button className="menu-item" onClick={onRemove}><Trash2 size={15} /> {tr('Delete view')}</button></>}
       </>
     )
@@ -1016,6 +1039,9 @@ function ViewSettings({ view, source, known, rows, onChange, onSource, onRemove 
           )}
         </>
       )}
+      {panel === 'open' && places.map((p) => (
+        <button key={p[0]} className="menu-item" aria-pressed={p === place} onClick={() => onChange({ openIn: p[0] })}><span className="spacer">{p[1]}</span>{p === place && <Check size={15} aria-hidden="true" />}</button>
+      ))}
       {panel === 'filter' && (
         <>
           {filters.map((f, i) => {

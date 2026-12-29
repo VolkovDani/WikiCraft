@@ -2564,6 +2564,84 @@ test('the page of a row or card opens beside the report', async ({ browser }) =>
   await ctx.close()
 })
 
+test('a view can open its pages at the side or in the centre with a click on the name', async ({ browser }) => {
+  const ctx = await browser.newContext({ storageState: ownerState })
+  const page = await ctx.newPage()
+  const headers = { 'x-wikicraft': '1' }
+  const create = async (title: string, parentId?: string) => {
+    const r = await ctx.request.post('/api/pages', { headers, data: { spaceKey: 'PRODUCT', title, markdown: `Text of ${title}`, parentId } })
+    expect(r.status()).toBe(201)
+    return (await r.json()).id as string
+  }
+  const parent = await create('Centre tasks')
+  const task = await create('Centre one', parent)
+  await ctx.request.put(`/api/pages/${task}/properties`, { headers, data: { properties: [{ key: 'Stage', type: 'text', value: 'Early' }] } })
+  const report = { type: 'macro', attrs: { name: 'detailssummary', params: { parent: '@self', headings: 'Stage', views: JSON.stringify([{ name: 'List', headings: 'Stage' }, { name: 'Cards', group: 'Stage', openIn: 'side' }]) } } }
+  await ctx.request.put(`/api/pages/${parent}/content`, { headers, data: { content: { type: 'doc', content: [report, { type: 'paragraph' }] } } })
+  await page.goto(`/pages/${parent}`)
+  const preview = page.locator('.page-preview')
+  const name = page.locator('tr.table-row').getByRole('link', { name: 'Centre one' })
+  await page.getByRole('button', { name: 'View settings' }).click()
+  await page.getByRole('button', { name: /^Open pages/ }).click()
+  await page.getByRole('button', { name: 'In the centre' }).click()
+  await expect(page.getByRole('button', { name: 'In the centre' })).toHaveAttribute('aria-pressed', 'true')
+  await page.keyboard.press('Escape')
+  await page.getByRole('button', { name: 'Done editing' }).click()
+  await name.click()
+  const dialog = page.getByRole('dialog', { name: 'Preview of “Centre one”' })
+  await expect(dialog).toContainText('Text of Centre one')
+  const box = (await dialog.boundingBox())!
+  expect(Math.abs(box.x + box.width / 2 - page.viewportSize()!.width / 2)).toBeLessThan(2)
+  // to the side and back; what is being typed stays
+  await dialog.getByRole('button', { name: 'Stage' }).click()
+  await dialog.locator('.page-props').getByRole('textbox').last().fill('Late')
+  await dialog.getByRole('button', { name: 'Show beside the page' }).click()
+  await expect(dialog).toHaveCount(0)
+  await preview.getByRole('button', { name: 'Show in the centre' }).click()
+  await dialog.getByRole('button', { name: 'Save' }).click()
+  await expect(page.locator('tr.table-row')).toContainText('Late')
+  // a click beside the window closes it, Escape too
+  await page.mouse.click(8, 300)
+  await expect(preview).toHaveCount(0)
+  await expect(name).toBeFocused()
+  await expect(page.locator('.page-title')).toHaveValue('Centre tasks')
+  await name.click()
+  await expect(dialog).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(preview).toHaveCount(0)
+  await expect(name).toBeFocused()
+  // the choice belongs to the view, and was saved with the page
+  await page.reload()
+  await name.click()
+  await expect(dialog).toBeVisible()
+  await page.keyboard.press('Escape')
+  const tab = ctx.waitForEvent('page')
+  await name.click({ modifiers: ['ControlOrMeta'] })
+  await expect((await tab).locator('.page-title')).toHaveValue('Centre one')
+  await (await tab).close()
+  await expect(preview).toHaveCount(0)
+  await page.getByRole('tab', { name: 'Cards' }).click()
+  await page.locator('.props-board-card').getByRole('link', { name: 'Centre one' }).click()
+  await expect(preview).toContainText('Text of Centre one')
+  await expect(dialog).toHaveCount(0)
+  // an open preview stays where it is when the view changes
+  await page.getByRole('tab', { name: 'List' }).click()
+  await expect(name).toBeVisible()
+  await expect(preview).toBeVisible()
+  await expect(dialog).toHaveCount(0)
+  const other = ctx.waitForEvent('page')
+  await preview.getByRole('link', { name: 'Open page' }).click({ modifiers: ['ControlOrMeta'] })
+  await (await other).close()
+  await expect(preview).toBeVisible()
+  await page.getByRole('tab', { name: 'Cards' }).click()
+  // a small window has no room for it
+  await page.keyboard.press('Escape')
+  await page.setViewportSize({ width: 700, height: 800 })
+  await page.locator('.props-board-card').getByRole('link', { name: 'Centre one' }).click()
+  await expect(page.locator('.page-title')).toHaveValue('Centre one')
+  await ctx.close()
+})
+
 test('a table can be grouped by a property, with a section for each value that folds', async ({ browser }) => {
   const ctx = await browser.newContext({ storageState: ownerState })
   const headers = { 'x-wikicraft': '1' }
@@ -2813,7 +2891,7 @@ test('properties report: cards only move for people who may edit the page, and a
   await expect(editor.locator('.ProseMirror[contenteditable="true"]')).toBeVisible({ timeout: 20_000 })
   await editor.getByRole('button', { name: 'View settings' }).click()
   const settings = editor.getByRole('group', { name: 'View settings' })
-  await settings.getByRole('button', { name: 'Pages' }).click()
+  await settings.getByRole('button', { name: /^Pages/ }).click()
   const labels = settings.getByLabel('Pages with these labels')
   const allSpaces = settings.getByLabel('All spaces (not only this one)')
   await expect(labels).toHaveValue('alpha')
