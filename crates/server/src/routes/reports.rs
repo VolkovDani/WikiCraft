@@ -305,15 +305,15 @@ fn is_list(rows: &[(String, Option<&Property>)]) -> bool {
     plain && rows.iter().any(|(text, _)| labels_in(text).len() > 1)
 }
 
-/// Rows in the groups of a view, as the page shows them: `first` (each may end in `:colour`),
-/// then the other values, and pages without one last, unless `first` has them elsewhere. A page
+/// Rows in the groups of a view, as the page shows them: `first` (each may end in `:colour`
+/// or `:colour!`), then the other values, and pages without one last, unless `first` has them elsewhere. A page
 /// is there once, in the first of its groups, and not at all when these are all hidden.
 fn group_rows(rows: Vec<PropertyRow>, by: &str, first: &[String], hidden: &[String]) -> Vec<PropertyRow> {
     const COLORS: [&str; 9] = ["gray", "brown", "orange", "yellow", "green", "blue", "purple", "pink", "red"];
     // `@none` stands for pages without a value
     let name = |v: &str| Some(v.trim().to_lowercase()).filter(|v| v != "@none").unwrap_or_default();
     let without_color = |v: &str| match v.rsplit_once(':') {
-        Some((v, c)) if COLORS.contains(&c.to_lowercase().as_str()) => name(v),
+        Some((v, c)) if COLORS.contains(&c.trim_end_matches('!').to_lowercase().as_str()) => name(v),
         _ => name(v),
     };
     let mut first: Vec<String> = first.iter().map(|v| without_color(v)).collect();

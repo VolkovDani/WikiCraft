@@ -116,6 +116,16 @@ pub struct BackupSpace {
     /// the space's look `{accentColor?, hideBlog?}`
     #[serde(default)]
     pub look: Value,
+    #[serde(default)]
+    pub property_colors: Vec<BackupColor>,
+}
+
+/// The colour chosen for a value of a select or multi-select property.
+#[derive(Serialize, Deserialize, sqlx::FromRow)]
+pub struct BackupColor {
+    pub key: String,
+    pub value: String,
+    pub color: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -340,11 +350,16 @@ pub async fn run_export(state: &AppState, job_id: Uuid, actor: Uuid, input: &Val
                 .bind(&ids)
                 .fetch_all(&state.db)
                 .await?;
+                let property_colors =
+                    sqlx::query_as::<_, BackupColor>("SELECT key, value, color FROM property_colors WHERE space_id = $1 ORDER BY key, value")
+                        .bind(space_id)
+                        .fetch_all(&state.db)
+                        .await?;
                 let manifest = Manifest {
                     format: BACKUP_FORMAT.into(),
                     version: 1,
                     exported_at: stamp,
-                    space: BackupSpace { key: key.clone(), name: name.clone(), description: description.clone(), icon: icon.clone(), default_role: default_role.clone(), home_page_id: home, shortcuts: shortcuts.clone(), look: look.clone() },
+                    space: BackupSpace { key: key.clone(), name: name.clone(), description: description.clone(), icon: icon.clone(), default_role: default_role.clone(), home_page_id: home, shortcuts: shortcuts.clone(), look: look.clone(), property_colors },
                     pages: pages
                         .iter()
                         .map(|pg| BackupPage {
@@ -985,6 +1000,15 @@ pub async fn run_restore(state: &AppState, job_id: Uuid, actor: Uuid, archive: &
     }
     if let Ok(look) = crate::routes::spaces::clean_look(&m.space.look) {
         sqlx::query("UPDATE spaces SET look = $2 WHERE id = $1").bind(space.id).bind(look).execute(&state.db).await?;
+    }
+    for c in m.space.property_colors.iter().filter(|c| crate::routes::properties::COLORS.contains(&c.color.as_str())) {
+        sqlx::query("INSERT INTO property_colors (space_id, key, value, color) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING")
+            .bind(space.id)
+            .bind(&c.key)
+            .bind(&c.value)
+            .bind(&c.color)
+            .execute(&state.db)
+            .await?;
     }
     if let Some(home) = m.space.home_page_id.and_then(|h| page_ids.get(&h)) {
         sqlx::query("UPDATE spaces SET home_page_id = $2 WHERE id = $1").bind(space.id).bind(home).execute(&state.db).await?;

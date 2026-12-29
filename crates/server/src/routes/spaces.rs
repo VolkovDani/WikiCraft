@@ -446,6 +446,7 @@ pub async fn copy(
         limit: 10_000,
     };
     let copied = crate::routes::pages::copy_tree(&state, &opts, roots).await?;
+    crate::routes::properties::copy_colors(&state, src.id, space.id).await?;
     // templates for new pages below a page follow the copied space templates
     let (olds, news): (Vec<String>, Vec<String>) = template_ids.into_iter().unzip();
     sqlx::query(

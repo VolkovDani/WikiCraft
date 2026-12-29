@@ -239,6 +239,8 @@ async fn export_and_restore_a_space() {
     assert!(s["content"].to_string().contains("/api/attachments/"), "image re-imported as attachment");
 
     // ---- Backup: space admins only; restores everything into a new space
+    let (st, _) = app.put(&owner, "/spaces/DOC/properties/options", json!({"property": "Team", "value": "Ben", "color": "pink"})).await;
+    assert_eq!(st, 200);
     let (st, _) = app.post(&member, "/spaces/DOC/export", json!({"format": "backup"})).await;
     assert_eq!(st, 403);
     let mut z = export(&app, &owner, "DOC", "backup").await;
@@ -277,6 +279,7 @@ async fn export_and_restore_a_space() {
     assert!(g["content"].to_string().contains(&format!("/pages/{r_setup}#install")), "links point at the restored page");
     let team = g["properties"].as_array().unwrap().iter().find(|p| p["key"] == "Team").unwrap();
     assert_eq!((&team["type"], &team["value"]), (&json!("multiselect"), &json!(["Ann", "Ben"])));
+    assert_eq!(team["colors"], json!({"Ben": "pink"}));
     let pair = g["properties"].as_array().unwrap().iter().find(|p| p["key"] == "Pair").unwrap();
     assert_eq!((&pair["type"], &pair["value"]), (&json!("user"), &json!([member_id, owner_id])), "several persons, in their order");
     let files = g["properties"].as_array().unwrap().iter().find(|p| p["key"] == "Files").unwrap();
