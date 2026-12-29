@@ -4,6 +4,7 @@ import { useQuery } from '@tanstack/react-query'
 import { Paperclip, Tag } from 'lucide-react'
 import { api, formatBytes, formatDate, type PageListItem } from '../api'
 import { Spinner } from '../ui'
+import { fileUrl } from '../components/FileMenu'
 
 export default function LabelPage() {
   const { name } = useParams()
@@ -37,7 +38,7 @@ export default function LabelPage() {
             {files.data.map((f) => (
               <div key={f.id} className="row" style={{ gap: 10, padding: '8px 10px' }}>
                 <div style={{ flex: 1, minWidth: 0 }}>
-                  <a href={`/api/attachments/${f.id}/content`} target="_blank" rel="noreferrer" style={{ fontWeight: 500 }}>{f.filename}</a>
+                  <a href={fileUrl(f)} target="_blank" rel="noreferrer" style={{ fontWeight: 500 }}>{f.filename}</a>
                   <div className="faint small">{t('on')}{' '}<Link to={`/pages/${f.pageId}`}>{f.pageTitle}</Link> · {f.spaceName} · {formatBytes(f.size)}
                   </div>
                 </div>

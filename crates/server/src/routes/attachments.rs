@@ -195,16 +195,7 @@ pub async fn check_upload(state: &AppState, ws: Uuid, space: Uuid, filename: &st
     if size > p.max_file_mb * MB {
         return Err(ApiError::bad_t("{name} is larger than {max} MB, the largest file this wiki takes", &[("name", &filename), ("max", &p.max_file_mb)]));
     }
-    let ext = extension(filename);
-    if !p.allowed_types.is_empty() && !p.allowed_types.contains(&ext) {
-        return Err(ApiError::bad_t(
-            "{name}: only these file types can be uploaded here: {types}",
-            &[("name", &filename), ("types", &p.allowed_types.join(", "))],
-        ));
-    }
-    if p.blocked_types.contains(&ext) {
-        return Err(ApiError::bad_t("{name}: .{ext} files can't be uploaded here", &[("name", &filename), ("ext", &ext)]));
-    }
+    check_type(&p, filename)?;
     let mb = |b: u64| b.div_ceil(MB);
     if p.space_quota_mb > 0 {
         let used = storage_used(state, ws, Some(space)).await?;
@@ -223,6 +214,21 @@ pub async fn check_upload(state: &AppState, ws: Uuid, space: Uuid, filename: &st
                 &[("used", &mb(used)), ("quota", &p.workspace_quota_mb)],
             ));
         }
+    }
+    Ok(())
+}
+
+/// Whether the workspace takes files with the ending of this name.
+fn check_type(p: &UploadPolicy, filename: &str) -> ApiResult<()> {
+    let ext = extension(filename);
+    if !p.allowed_types.is_empty() && !p.allowed_types.contains(&ext) {
+        return Err(ApiError::bad_t(
+            "{name}: only these file types can be uploaded here: {types}",
+            &[("name", &filename), ("types", &p.allowed_types.join(", "))],
+        ));
+    }
+    if p.blocked_types.contains(&ext) {
+        return Err(ApiError::bad_t("{name}: .{ext} files can't be uploaded here", &[("name", &filename), ("ext", &ext)]));
     }
     Ok(())
 }
@@ -555,13 +561,63 @@ pub async fn delete(State(state): State<AppState>, CurrentUser(user): CurrentUse
     }
     sqlx::query("UPDATE attachments SET deleted_at = now() WHERE id = $1").bind(id).execute(&state.db).await?;
     // properties don't keep it
-    for (key, files) in crate::routes::properties::file_lists(&state, page_id).await? {
+    refresh_properties(&state, page_id, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Brings the file properties with this file, and the search, up to date.
+async fn refresh_properties(state: &AppState, page_id: Uuid, id: Uuid) -> ApiResult<()> {
+    for (key, files) in crate::routes::properties::file_lists(state, page_id).await? {
         if files.contains(&id) {
-            crate::routes::properties::set_files(&state, page_id, &key, &files).await?;
+            crate::routes::properties::set_files(state, page_id, &key, &files).await?;
         }
     }
     state.search.enqueue(page_id);
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct RenameBody {
+    filename: String,
+}
+
+/// `PATCH /attachments/{id}` `{filename}`: renames a file. Links to it keep working, as they have its id.
+pub async fn rename(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<Uuid>,
+    Json(req): Json<RenameBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let page_id = page_of(&state, id).await?;
+    let ws = user.workspace_id;
+    let p = Principal::load(&state, Some(user)).await?;
+    require_page(&state, &p, page_id, Need::Edit).await?;
+    if req.filename.trim().is_empty() {
+        return Err(ApiError::bad("a file needs a name"));
+    }
+    let (kind, old): (String, String) =
+        sqlx::query_as("SELECT p.kind, a.filename FROM attachments a JOIN pages p ON p.id = a.page_id WHERE a.id = $1").bind(id).fetch_one(&state.db).await?;
+    if kind == "whiteboard" {
+        // the board finds its pictures by their names
+        return Err(ApiError::bad("files of a whiteboard can't be renamed"));
+    }
+    let filename = clean_filename(&req.filename);
+    if extension(&filename) != extension(&old) {
+        check_type(&upload_policy(&state, ws).await?, &filename)?;
+    }
+    let done = sqlx::query("UPDATE attachments SET filename = $2, updated_at = now() WHERE id = $1 AND deleted_at IS NULL")
+        .bind(id)
+        .bind(&filename)
+        .execute(&state.db)
+        .await;
+    match done {
+        Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
+            return Err(ApiError::conflict_t("this page already has a file named {name}", &[("name", &filename)]));
+        }
+        done => done?,
+    };
+    refresh_properties(&state, page_id, id).await?;
+    Ok(Json(serde_json::json!({ "id": id, "filename": filename })))
 }
 
 #[derive(Serialize, sqlx::FromRow)]
