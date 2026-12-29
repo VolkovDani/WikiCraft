@@ -1229,6 +1229,11 @@ pub async fn copy_tree(state: &AppState, opts: &TreeCopy<'_>, roots: Vec<(Uuid, 
                 .execute(&state.db)
                 .await?;
         }
+        // file properties have the copy's own attachments, or none
+        for (key, files) in crate::routes::properties::file_lists(state, *new).await? {
+            let own: Vec<Uuid> = files.iter().filter_map(|f| ids.get(f).copied()).collect();
+            crate::routes::properties::set_files(state, *new, &key, &own).await?;
+        }
         // restrictions travel with the copy (copying must never widen access)
         sqlx::query("INSERT INTO page_restrictions (page_id, kind, subject_type, subject_id) SELECT $2, kind, subject_type, subject_id FROM page_restrictions WHERE page_id = $1")
             .bind(src)

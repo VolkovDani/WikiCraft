@@ -289,8 +289,7 @@ pub async fn run_export(state: &AppState, job_id: Uuid, actor: Uuid, input: &Val
     };
 
     let page_files: HashMap<Uuid, String> = pages.iter().map(|pg| (pg.row.id, pg.path.clone())).collect();
-    let att_files: HashMap<Uuid, String> =
-        attachments.iter().filter(|a| a.blob_key.is_some()).map(|a| (a.id, format!("_attachments/{}/{}", a.id, safe_segment(&a.filename)))).collect();
+    let att_files: HashMap<Uuid, String> = attachments.iter().filter(|a| a.blob_key.is_some()).map(|a| (a.id, attachment_path(a.id, &a.filename))).collect();
     let result: anyhow::Result<()> = async {
         // attachments (the same file layout in every format)
         for (i, a) in attachments.iter().enumerate() {
@@ -508,6 +507,11 @@ fn assign_paths(pages: &mut [Page]) {
     }
 }
 
+/// Where an attachment is in the archive.
+fn attachment_path(id: Uuid, filename: &str) -> String {
+    format!("_attachments/{id}/{}", safe_segment(filename))
+}
+
 /// Relative URL from the archive file `from` to the archive file `to`.
 fn relative(from: &str, to: &str) -> String {
     let from_dir: Vec<&str> = from.split('/').collect::<Vec<_>>().split_last().map(|(_, d)| d.to_vec()).unwrap_or_default();
@@ -601,8 +605,8 @@ fn markdown_page(pg: &Page, doc: &Node) -> String {
             .map(|pr| {
                 let v = match (pr.kind.as_str(), &pr.value) {
                     ("number" | "multiselect", Some(v)) => v.clone(),
-                    // several persons are a list of their names
-                    ("user", _) if pr.is_list() => json!(pr.labels()),
+                    // several persons, and files, are a list of their names
+                    ("user" | "file", _) if pr.is_list() => json!(pr.labels()),
                     _ => Value::String(pr.display()),
                 };
                 format!("{}: {v}", Value::String(pr.key.clone()))
@@ -657,8 +661,14 @@ fn html_page(lang: &str, pg: &Page, doc: &Node, file: &str, by_id: &HashMap<Uuid
             .iter()
             .map(|pr| {
                 let text = e(&pr.display());
+                let files: Vec<String> = pr
+                    .files
+                    .iter()
+                    .map(|f| format!("<a href=\"{}\">{}</a>", e(&relative(file, &attachment_path(f.id, &f.filename))), e(&f.filename)))
+                    .collect();
                 let cell = match (pr.kind.as_str(), pr.value.as_ref().and_then(Value::as_str)) {
                     ("url", Some(u)) => format!("<a href=\"{}\">{text}</a>", e(u)),
+                    ("file", _) => files.join(", "),
                     _ => text,
                 };
                 format!("<tr><th>{}</th><td>{cell}</td></tr>", e(&pr.key))
@@ -717,6 +727,8 @@ async fn restore_properties(state: &AppState, ws: Uuid, page: Uuid, props: &[Bac
                 Some((labels, text)) if !labels.is_empty() => ("multiselect".into(), Some(json!(labels)), text),
                 _ => ("multiselect".into(), None, String::new()),
             },
+            // the files follow with the attachments
+            "file" => ("file".into(), None, String::new()),
             k if crate::routes::properties::KINDS.contains(&k) => {
                 let text = match &pr.value {
                     Some(Value::String(s)) => s.clone(),
@@ -1010,6 +1022,10 @@ pub async fn run_restore(state: &AppState, job_id: Uuid, actor: Uuid, archive: &
 
     // content with links, images and inline comment anchors pointing at the new ids
     for pg in &m.pages {
+        for pr in pg.properties.iter().filter(|pr| pr.kind == "file") {
+            let files: Vec<Uuid> = crate::routes::properties::ids_in(pr.value.as_ref()).iter().filter_map(|f| att_ids.get(f).copied()).collect();
+            crate::routes::properties::set_files(state, page_ids[&pg.id], &crate::routes::properties::clean_key(&pr.key), &files).await?;
+        }
         let mut doc = Node::from_json(&pg.content).unwrap_or_else(|_| Node::empty_doc());
         remap_content(&mut doc, &page_ids, &att_ids, &comment_ids);
         wikicraft_doc_model::blocks::ensure_ids(&mut doc);

@@ -2457,6 +2457,84 @@ test('a person property takes several people, in the panel and in the cells of a
   await ctx.close()
 })
 
+test('a file property holds files of the page, uploaded or picked in the panel and in the cells of a report', async ({ browser }) => {
+  const ctx = await browser.newContext({ storageState: ownerState })
+  const headers = { 'x-wikicraft': '1' }
+  const create = async (title: string, parentId?: string) => {
+    const r = await ctx.request.post('/api/pages', { headers, data: { spaceKey: 'PRODUCT', title, parentId, markdown: title } })
+    expect(r.status()).toBe(201)
+    return (await r.json()).id as string
+  }
+  const report = await create('Certificates')
+  const pump = await create('Pump P1', report)
+  const valve = await create('Valve V1', report)
+  await ctx.request.put(`/api/pages/${valve}/properties`, { headers, data: { properties: [{ key: 'Papers', type: 'file', value: null }] } })
+  await ctx.request.put(`/api/pages/${report}/content`, { headers, data: { content: { type: 'doc', content: [{ type: 'macro', attrs: { name: 'detailssummary', params: { parent: '@self' } } }] } } })
+  const file = (name: string) => ({ name, mimeType: 'text/plain', buffer: Buffer.from(name) })
+  const names = async (id: string) => ((await (await ctx.request.get(`/api/pages/${id}/properties`)).json()).properties[0].files ?? []).map((f: { filename: string }) => f.filename)
+
+  const page = await ctx.newPage()
+  await page.goto(`/pages/${pump}`)
+  await page.getByRole('button', { name: 'More' }).click()
+  await page.getByText('Add property').click()
+  await page.getByLabel('Property name').fill('Papers')
+  await expect(page.getByLabel('Property type')).toHaveValue('file')
+  const props = page.getByRole('table', { name: 'Page properties' })
+  await props.locator('input[type=file]').setInputFiles([file('manual.txt'), file('test report.txt')])
+  await expect(props.getByRole('button', { name: /^Remove / })).toHaveCount(2)
+  await props.getByRole('button', { name: 'Remove manual.txt' }).click()
+  // it is still attached to the page, and can be picked again
+  await props.getByRole('option', { name: 'manual.txt' }).click()
+  await props.getByRole('button', { name: 'Save' }).click()
+  await expect(props.getByRole('link')).toHaveText([/test report\.txt/, /manual\.txt/])
+  expect(await names(pump)).toEqual(['test report.txt', 'manual.txt'])
+  // another type and back: what is listed is what is saved
+  await props.getByRole('button', { name: 'Papers' }).click()
+  await expect(props.getByRole('button', { name: /^Remove / })).toHaveCount(2)
+  await page.getByLabel('Property type').selectOption('text')
+  await page.getByLabel('Property type').selectOption('file')
+  await expect(props.getByRole('option', { name: 'manual.txt' })).toBeVisible()
+  await expect(props.getByRole('button', { name: /^Remove / })).toHaveCount(0)
+  await props.getByRole('button', { name: 'Cancel' }).click()
+
+  // in the cell of a report: a click elsewhere waits for the upload, then saves
+  await page.goto(`/pages/${report}`)
+  const cell = (title: string) => page.getByRole('row', { name: title }).getByRole('cell').nth(1)
+  await expect(cell('Pump P1').getByRole('link')).toHaveCount(2, { timeout: 20_000 })
+  await page.getByRole('button', { name: 'Change Papers of “Valve V1”' }).click()
+  const editor = page.getByRole('dialog', { name: 'Papers' })
+  let go = () => {}
+  const held = new Promise<void>((resolve) => { go = resolve })
+  await page.route('**/attachments', async (route) => { if (route.request().method() === 'POST') await held; await route.continue() })
+  await editor.locator('input[type=file]').setInputFiles(file('drawing.txt'))
+  await expect(editor.getByRole('button', { name: 'Uploading…' })).toBeVisible()
+  await page.getByPlaceholder('Untitled').click()
+  await expect(editor).toBeVisible()
+  go()
+  await expect(editor.getByRole('button', { name: 'Remove drawing.txt' })).toBeVisible()
+  await page.getByPlaceholder('Untitled').click()
+  await expect(editor).toHaveCount(0)
+  await expect(cell('Valve V1').getByRole('link')).toHaveText([/drawing\.txt/])
+  const href = await cell('Valve V1').getByRole('link').getAttribute('href')
+  expect(await (await ctx.request.get(href!)).text()).toBe('drawing.txt')
+  expect(await names(valve)).toEqual(['drawing.txt'])
+
+  // another cell opened during the upload: the file still gets into the first one
+  const again = new Promise<void>((resolve) => { go = resolve })
+  await page.unroute('**/attachments')
+  await page.route('**/attachments', async (route) => { if (route.request().method() === 'POST') await again; await route.continue() })
+  await page.getByRole('button', { name: 'Change Papers of “Valve V1”' }).click()
+  await editor.locator('input[type=file]').setInputFiles(file('late.txt'))
+  await expect(editor.getByRole('button', { name: 'Uploading…' })).toBeVisible()
+  await page.getByRole('button', { name: 'Change Papers of “Pump P1”' }).click({ force: true })
+  await expect(page.getByRole('dialog', { name: 'Change Papers of “Pump P1”' })).toBeVisible()
+  go()
+  await expect(cell('Valve V1').getByRole('link')).toHaveText([/drawing\.txt/, /late\.txt/])
+  expect(await names(valve)).toEqual(['drawing.txt', 'late.txt'])
+  expect(await names(pump)).toEqual(['test report.txt', 'manual.txt'])
+  await ctx.close()
+})
+
 test('properties are changed in the cells of a report, and pages added below it', async ({ browser }) => {
   const ctx = await browser.newContext({ storageState: ownerState })
   const headers = { 'x-wikicraft': '1' }

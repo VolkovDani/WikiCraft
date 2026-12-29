@@ -906,6 +906,9 @@ impl<'a> Sql<'a> {
                         self.bind(vs.clone());
                         // one of several persons (a name can have a comma)
                         self.push(") OR (pp.kind = 'user' AND jsonb_typeof(pp.value) = 'array' AND EXISTS (SELECT 1 FROM users pu WHERE pp.value ? pu.id::text AND lower(pu.name) = ANY(");
+                        self.bind(vs.clone());
+                        // one of the files
+                        self.push("))) OR (pp.kind = 'file' AND EXISTS (SELECT 1 FROM attachments pf WHERE pf.page_id = pp.page_id AND pf.deleted_at IS NULL AND pp.value ? pf.id::text AND lower(pf.filename) = ANY(");
                         self.bind(vs);
                         self.push("))))");
                     }

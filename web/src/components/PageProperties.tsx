@@ -2,8 +2,8 @@ import { t as tr } from '../i18n'
 import { useEffect, useMemo, useRef, useState, type ComponentType } from 'react'
 import { Link } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlignLeft, Calendar, CircleDot, FileText, Hash, Link2, Plus, Tags, Trash2, User, X } from 'lucide-react'
-import { api, formatDateOnly, type Page, type PageProperty, type PropertyData, type PropertyType, type SearchHit } from '../api'
+import { AlignLeft, Calendar, CircleDot, FileText, Hash, Image as ImageIcon, Link2, Paperclip, Plus, Tags, Trash2, Upload, User, X } from 'lucide-react'
+import { api, formatDateOnly, type Attachment, type Page, type PageProperty, type PropertyData, type PropertyFile, type PropertyType, type SearchHit } from '../api'
 import { Avatar, useToast } from '../ui'
 
 export const PROPERTY_TYPES: { type: PropertyType; label: string; icon: ComponentType<{ size?: number; className?: string }> }[] = [
@@ -15,6 +15,7 @@ export const PROPERTY_TYPES: { type: PropertyType; label: string; icon: Componen
   { type: 'user', label: tr('Person'), icon: User },
   { type: 'url', label: tr('Web address'), icon: Link2 },
   { type: 'page', label: tr('Page'), icon: FileText },
+  { type: 'file', label: tr('Files'), icon: Paperclip },
 ]
 
 const typeInfo = (t: PropertyType) => PROPERTY_TYPES.find((x) => x.type === t) ?? PROPERTY_TYPES[0]
@@ -55,6 +56,11 @@ function peopleOf({ value, label, people }: Pick<PageProperty, 'value' | 'label'
   return value ? [{ id: String(value), name: label }] : []
 }
 
+function FileIcon({ file }: { file: PropertyFile }) {
+  const Icon = file.mediaType.startsWith('image/') ? ImageIcon : FileText
+  return <Icon size={14} aria-hidden="true" />
+}
+
 function shortUrl(u: string) {
   try {
     const url = new URL(u)
@@ -68,7 +74,7 @@ function shortUrl(u: string) {
 }
 
 /** A property's value, read-only. */
-export function PropertyValue({ prop }: { prop: Pick<PageProperty, 'type' | 'value' | 'label' | 'people'> }) {
+export function PropertyValue({ prop }: { prop: Pick<PageProperty, 'type' | 'value' | 'label' | 'people' | 'files'> }) {
   const v = prop.value
   if (v === null || v === undefined || v === '') return <span className="faint">{tr('Empty')}</span>
   switch (prop.type) {
@@ -90,6 +96,14 @@ export function PropertyValue({ prop }: { prop: Pick<PageProperty, 'type' | 'val
             </Link>
           ) : (
             <span key={id} className="faint">{tr('Unknown person')}</span>
+          ))}
+        </span>
+      )
+    case 'file':
+      return (
+        <span className="prop-people">
+          {prop.files?.map((f) => (
+            <a key={f.id} href={`/api/attachments/${f.id}/content`} target="_blank" rel="noopener noreferrer" className="prop-file"><FileIcon file={f} /> {f.filename}</a>
           ))}
         </span>
       )
@@ -180,6 +194,7 @@ export function PageProperties({ page, canEdit, adding, onAddingDone }: { page: 
         editing === i ? (
           <PropertyEditor
             key={pr.key}
+            page={page.id}
             initial={pr}
             uses={uses.data ?? []}
             taken={props.filter((_, j) => j !== i).map((p) => p.key.toLowerCase())}
@@ -212,6 +227,7 @@ export function PageProperties({ page, canEdit, adding, onAddingDone }: { page: 
       )}
       {editing === 'new' && (
         <PropertyEditor
+          page={page.id}
           uses={uses.data ?? []}
           taken={props.map((p) => p.key.toLowerCase())}
           onCancel={() => setEditing(null)}
@@ -234,6 +250,7 @@ function PropIcon({ type }: { type: PropertyType }) {
 }
 
 function PropertyEditor({
+  page,
   initial,
   uses,
   taken,
@@ -241,6 +258,7 @@ function PropertyEditor({
   onCancel,
   onRemove,
 }: {
+  page: string
   initial?: PageProperty
   uses: KeyUse[]
   taken: string[]
@@ -254,6 +272,7 @@ function PropertyEditor({
   const [value, setValue] = useState<PropertyData>(initial?.value ?? null)
   const [label, setLabel] = useState<string | null>(initial?.label ?? null)
   const [busy, setBusy] = useState(false)
+  const [uploading, setUploading] = useState(false)
   const keyRef = useRef<HTMLInputElement>(null)
   useEffect(() => keyRef.current?.focus(), [])
   const use = uses.find((u) => u.key.toLowerCase() === key.trim().toLowerCase())
@@ -263,7 +282,7 @@ function PropertyEditor({
   }, [use, typeTouched])
   const changeType = (t: PropertyType) => {
     setTypeTouched(true)
-    if (t === 'user' || t === 'page' || type === 'user' || type === 'page') {
+    if ([t, type].some((x) => x === 'user' || x === 'page' || x === 'file')) {
       setValue(null)
       setLabel(null)
     } else if (t === 'multiselect') {
@@ -277,7 +296,7 @@ function PropertyEditor({
   }
   const duplicate = taken.includes(key.trim().toLowerCase())
   const submit = async () => {
-    if (!key.trim() || duplicate || busy) return
+    if (!key.trim() || duplicate || busy || uploading) return
     setBusy(true)
     const ok = await onSave({ key: key.trim(), type, value: value === '' ? null : value, label })
     if (!ok) setBusy(false)
@@ -286,7 +305,7 @@ function PropertyEditor({
     if (e.key === 'Escape') {
       e.preventDefault()
       onCancel()
-    } else if (e.key === 'Enter' && !(e.target instanceof HTMLTextAreaElement && !e.metaKey && !e.ctrlKey)) {
+    } else if (e.key === 'Enter' && !(e.target instanceof HTMLButtonElement) && !(e.target instanceof HTMLTextAreaElement && !e.metaKey && !e.ctrlKey)) {
       e.preventDefault()
       submit()
     }
@@ -309,16 +328,16 @@ function PropertyEditor({
         <datalist id={listId}>
           {uses.filter((u) => !taken.includes(u.key.toLowerCase())).map((u) => <option key={u.key} value={u.key} />)}
         </datalist>
-        <select className="select" style={{ width: 150 }} aria-label={tr('Property type')} value={type} onChange={(e) => changeType(e.target.value as PropertyType)}>
+        <select className="select" style={{ width: 150 }} aria-label={tr('Property type')} value={type} disabled={uploading} onChange={(e) => changeType(e.target.value as PropertyType)}>
           {PROPERTY_TYPES.map((t) => <option key={t.type} value={t.type}>{t.label}</option>)}
         </select>
       </div>
       <div style={{ marginTop: 6 }}>
-        <ValueInput type={type} value={value} label={label} people={initial?.people} suggestions={use?.values ?? []} onChange={(v, l) => { setValue(v); setLabel(l ?? null) }} />
+        <ValueInput type={type} value={value} label={label} people={initial?.people} files={initial?.files} page={page} onUploading={(on) => { setUploading(on); setTypeTouched(true) }} suggestions={use?.values ?? []} onChange={(v, l) => { setValue(v); setLabel(l ?? null); if (type === 'file') setTypeTouched(true) }} />
       </div>
       {duplicate && <div className="small" style={{ color: 'var(--danger)', marginTop: 4 }}>{tr('This page already has a property with that name.')}</div>}
       <div className="row" style={{ gap: 6, marginTop: 8 }}>
-        <button className="btn btn-primary btn-sm" disabled={!key.trim() || duplicate || busy} onClick={submit}>{tr('Save')}</button>
+        <button className="btn btn-primary btn-sm" disabled={!key.trim() || duplicate || busy || uploading} onClick={submit}>{tr('Save')}</button>
         <button className="btn btn-sm" onClick={onCancel}>{tr('Cancel')}</button>
         <span className="spacer" />
         {onRemove && (
@@ -337,6 +356,10 @@ export function ValueInput({
   value,
   label,
   people,
+  files,
+  page,
+  onUploading,
+  onUploaded,
   suggestions,
   onChange,
   onPick,
@@ -347,6 +370,12 @@ export function ValueInput({
   label: string | null
   /** the names of several persons, at first */
   people?: PageProperty['people']
+  /** the files there are at first, the page they are attached to, and whether more are on their way */
+  files?: PropertyFile[]
+  page: string
+  onUploading: (busy: boolean) => void
+  /** the files, when the input was gone before the upload was done */
+  onUploaded?: (v: PropertyData) => void
   suggestions: string[]
   onChange: (v: PropertyData, label?: string | null) => void
   onPick?: (v: PropertyData) => void
@@ -379,6 +408,8 @@ export function ValueInput({
       return <LabelsInput value={value} suggestions={suggestions} onChange={onChange} colorOf={colorOf} />
     case 'user':
       return <PeopleInput initial={peopleOf({ value, label, people })} onChange={onChange} />
+    case 'file':
+      return <FilesInput page={page} initial={(files ?? []).filter((f) => Array.isArray(value) && value.includes(f.id))} onChange={onChange} onUploading={onUploading} onUploaded={onUploaded} />
     case 'page':
       return <PagePicker value={str} label={label} onChange={(v, l) => (v && onPick ? onPick(v) : onChange(v, l))} />
     default:
@@ -497,6 +528,80 @@ function PeopleInput({ initial, onChange }: { initial: Person[]; onChange: (v: P
             </button>
           ))}
         </div>
+      )}
+    </div>
+  )
+}
+
+/** The files of a file property: uploaded here, or picked from the attachments of the page. */
+function FilesInput({ page, initial, onChange, onUploading, onUploaded }: { page: string; initial: PropertyFile[]; onChange: (v: PropertyData) => void; onUploading: (busy: boolean) => void; onUploaded?: (v: PropertyData) => void }) {
+  const qc = useQueryClient()
+  const toast = useToast()
+  const [files, setFiles] = useState(initial)
+  const [busy, setBusy] = useState(false)
+  const input = useRef<HTMLInputElement>(null)
+  const button = useRef<HTMLButtonElement>(null)
+  const shown = useRef(true)
+  useEffect(() => {
+    shown.current = true
+    return () => { shown.current = false }
+  }, [])
+  const attached = useQuery({ queryKey: ['attachments', page], queryFn: () => api.get<Attachment[]>(`/pages/${page}/attachments`) })
+  const idsOf = (list: PropertyFile[]) => (list.length ? list.map((f) => f.id) : null)
+  const change = (next: PropertyFile[]) => {
+    setFiles(next)
+    onChange(idsOf(next))
+  }
+  /** after a click on a button that goes away */
+  const pick = (next: PropertyFile[]) => {
+    change(next)
+    button.current?.focus()
+  }
+  const plus = (more: PropertyFile[]) => [...files, ...more.filter((m) => !files.some((f) => f.id === m.id))]
+  const upload = async (list: File[]) => {
+    if (!list.length || busy) return
+    setBusy(true)
+    onUploading(true)
+    try {
+      const form = new FormData()
+      list.forEach((f) => form.append('file', f, f.name))
+      const next = plus(await api.upload<Attachment[]>(`/pages/${page}/attachments`, form))
+      if (shown.current) change(next)
+      else onUploaded?.(idsOf(next))
+    } catch (e) {
+      toast(e instanceof Error ? e.message : tr('Upload failed'))
+    } finally {
+      // also after an error: some of the files can be there
+      qc.invalidateQueries({ queryKey: ['attachments', page] })
+      setBusy(false)
+      onUploading(false)
+    }
+  }
+  const others = (attached.data ?? []).filter((a) => !files.some((f) => f.id === a.id))
+  return (
+    <div onDragOver={(e) => { e.preventDefault(); e.stopPropagation() }} onDrop={(e) => { e.preventDefault(); e.stopPropagation(); void upload([...e.dataTransfer.files]) }}>
+      {files.map((f) => (
+        <div key={f.id} className="row prop-file" style={{ marginBottom: 4 }}>
+          <FileIcon file={f} />
+          <span style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>{f.filename}</span>
+          <button type="button" className="icon-btn" title={tr('Remove {name}', { name: f.filename })} aria-label={tr('Remove {name}', { name: f.filename })} disabled={busy} onClick={() => pick(files.filter((x) => x.id !== f.id))}><X size={13} /></button>
+        </div>
+      ))}
+      <input ref={input} type="file" multiple hidden onChange={(e) => { void upload([...e.target.files ?? []]); e.target.value = '' }} />
+      <button ref={button} type="button" className="btn btn-sm" aria-disabled={busy} onClick={() => !busy && input.current?.click()}>
+        <Upload size={14} aria-hidden="true" /> {busy ? tr('Uploading…') : tr('Upload files (or drop here)')}
+      </button>
+      {others.length > 0 && (
+        <>
+          <div className="faint small" style={{ marginTop: 8 }}>{tr('Files attached to this page')}</div>
+          <div className="list-plain" role="listbox" aria-label={tr('Files attached to this page')} style={{ maxHeight: 180, overflow: 'auto' }}>
+            {others.map((a) => (
+              <button key={a.id} type="button" role="option" aria-selected={false} className="menu-item" style={{ width: '100%' }} disabled={busy} onClick={() => pick(plus([a]))}>
+                <FileIcon file={a} /> <span style={{ overflowWrap: 'anywhere' }}>{a.filename}</span>
+              </button>
+            ))}
+          </div>
+        </>
       )}
     </div>
   )

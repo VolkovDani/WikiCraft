@@ -358,7 +358,10 @@ pub async fn upload(
     if ids.is_empty() {
         return Err(ApiError::bad("no file in request"));
     }
-    let rows = sqlx::query_as::<_, AttachmentRow>(sqlx::AssertSqlSafe(format!("{SELECT} WHERE a.id = ANY($1)"))).bind(&ids).fetch_all(&state.db).await?;
+    let rows = sqlx::query_as::<_, AttachmentRow>(sqlx::AssertSqlSafe(format!("{SELECT} WHERE a.id = ANY($1) ORDER BY array_position($1, a.id)")))
+        .bind(&ids)
+        .fetch_all(&state.db)
+        .await?;
     crate::webhooks::emit_page(
         &state,
         "attachment.created",
@@ -551,6 +554,12 @@ pub async fn delete(State(state): State<AppState>, CurrentUser(user): CurrentUse
         return Err(ApiError::Forbidden);
     }
     sqlx::query("UPDATE attachments SET deleted_at = now() WHERE id = $1").bind(id).execute(&state.db).await?;
+    // properties don't keep it
+    for (key, files) in crate::routes::properties::file_lists(&state, page_id).await? {
+        if files.contains(&id) {
+            crate::routes::properties::set_files(&state, page_id, &key, &files).await?;
+        }
+    }
     state.search.enqueue(page_id);
     Ok(StatusCode::NO_CONTENT)
 }
