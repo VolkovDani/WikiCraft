@@ -19,6 +19,8 @@ use crate::routes::spaces::load_space;
 
 pub const KINDS: &[&str] = &["text", "number", "date", "user", "select", "multiselect", "url", "page"];
 const MAX_PROPERTIES: usize = 50;
+/// Persons in one property.
+const MAX_PEOPLE: usize = 50;
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
@@ -32,9 +34,14 @@ pub struct Property {
     pub value: Option<Value>,
     #[serde(skip)]
     pub text_value: String,
-    /// the person's name or the linked page's title (null when gone or not visible)
+    /// the person's name or the linked page's title (null when gone or not visible); for several
+    /// persons their names in one text
     #[sqlx(default)]
     pub label: Option<String>,
+    /// the name of each person when there are several (null: gone)
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub people: Vec<Option<String>>,
 }
 
 impl Property {
@@ -46,9 +53,17 @@ impl Property {
         }
     }
 
-    /// The labels of a multi-select.
-    fn labels(&self) -> impl Iterator<Item = &str> {
-        self.text_value.split(LABEL_SEPARATOR).filter(|_| self.kind == "multiselect")
+    /// Can it hold several values: a multi-select, or several persons?
+    pub fn is_list(&self) -> bool {
+        self.kind == "multiselect" || !self.people.is_empty()
+    }
+
+    /// The labels of a multi-select, or the names of several persons.
+    pub fn labels(&self) -> Vec<&str> {
+        match self.kind.as_str() {
+            "multiselect" => self.text_value.split(LABEL_SEPARATOR).filter(|l| !l.is_empty()).collect(),
+            _ => self.people.iter().flatten().map(String::as_str).collect(),
+        }
     }
 }
 
@@ -70,6 +85,26 @@ pub fn label_list(value: &Value) -> Option<(Vec<String>, String)> {
     Some((labels, text))
 }
 
+/// The ids of a person or page property: one as text, several persons as a list.
+pub fn ids_in(value: Option<&Value>) -> Vec<Uuid> {
+    let id = |v: &Value| v.as_str().and_then(|s| Uuid::parse_str(s.trim()).ok());
+    match value {
+        Some(Value::Array(a)) => a.iter().filter_map(id).collect(),
+        Some(v) => id(v).into_iter().collect(),
+        None => vec![],
+    }
+}
+
+/// The value and text of a person property: one id stays plain text, several are a list.
+pub fn people_value(people: &[(Uuid, String)]) -> (Option<Value>, String) {
+    let value = match people {
+        [] => None,
+        [(id, _)] => Some(json!(id)),
+        _ => Some(json!(people.iter().map(|(id, _)| id).collect::<Vec<_>>())),
+    };
+    (value, people.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(LABEL_SEPARATOR))
+}
+
 /// The properties of several pages, with names and titles resolved for `p` (pages `p`
 /// can't see keep a null label).
 pub async fn load_many(state: &AppState, p: &Principal, pages: &[Uuid]) -> ApiResult<HashMap<Uuid, Vec<Property>>> {
@@ -78,9 +113,8 @@ pub async fn load_many(state: &AppState, p: &Principal, pages: &[Uuid]) -> ApiRe
             .bind(pages)
             .fetch_all(&state.db)
             .await?;
-    let id_of = |pr: &Property| pr.value.as_ref().and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok());
-    let user_ids: Vec<Uuid> = rows.iter().filter(|r| r.kind == "user").filter_map(id_of).collect();
-    let page_ids: Vec<Uuid> = rows.iter().filter(|r| r.kind == "page").filter_map(id_of).collect();
+    let ids_of = |kind: &str| -> Vec<Uuid> { rows.iter().filter(|r| r.kind == kind).flat_map(|r| ids_in(r.value.as_ref())).collect() };
+    let (user_ids, page_ids) = (ids_of("user"), ids_of("page"));
     let mut names: HashMap<Uuid, String> = HashMap::new();
     if !user_ids.is_empty() {
         let found: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, name FROM users WHERE id = ANY($1)").bind(&user_ids).fetch_all(&state.db).await?;
@@ -99,7 +133,12 @@ pub async fn load_many(state: &AppState, p: &Principal, pages: &[Uuid]) -> ApiRe
     let mut out: HashMap<Uuid, Vec<Property>> = HashMap::new();
     for r in &mut rows {
         if r.kind == "user" || r.kind == "page" {
-            r.label = id_of(r).and_then(|id| names.get(&id).cloned());
+            let found: Vec<Option<String>> = ids_in(r.value.as_ref()).iter().map(|id| names.get(id).cloned()).collect();
+            let known: Vec<&str> = found.iter().flatten().map(String::as_str).collect();
+            r.label = (!known.is_empty()).then(|| known.join(LABEL_SEPARATOR));
+            if found.len() > 1 {
+                r.people = found;
+            }
         }
     }
     for r in rows {
@@ -151,6 +190,29 @@ async fn normalize(state: &AppState, p: &Principal, ws: Uuid, key: &str, kind: &
             return Err(bad(format!("\"{key}\" is too long")));
         }
         return Ok(((!labels.is_empty()).then(|| json!(labels)), text));
+    }
+    if kind == "user"
+        && let Value::Array(list) = &value
+    {
+        if list.len() > MAX_PEOPLE {
+            return Err(ApiError::bad_t("\"{key}\" can have at most {count} people", &[("key", &key), ("count", &MAX_PEOPLE)]));
+        }
+        let mut ids: Vec<Uuid> = Vec::new();
+        for v in list {
+            let id = v.as_str().and_then(|s| Uuid::parse_str(s.trim()).ok()).ok_or_else(|| bad(format!("\"{key}\" must be a person")))?;
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        let names: HashMap<Uuid, String> = sqlx::query_as("SELECT id, name FROM users WHERE id = ANY($1) AND workspace_id = $2")
+            .bind(&ids)
+            .bind(ws)
+            .fetch_all(&state.db)
+            .await?
+            .into_iter()
+            .collect();
+        let people: Option<Vec<(Uuid, String)>> = ids.into_iter().map(|id| Some((id, names.get(&id)?.clone()))).collect();
+        return Ok(people_value(&people.ok_or_else(|| bad(format!("\"{key}\": unknown person")))?));
     }
     let s = match &value {
         Value::Null => return Ok((None, String::new())),
@@ -364,10 +426,10 @@ pub fn matches(props: &[(String, String)], typed: &[Property], conds: &[Conditio
             (Ok(x), Ok(y)) => x.partial_cmp(&y),
             _ => Some(a.cmp(&b)),
         };
-        // a multi-select also equals each of its labels
+        // a multi-select also equals each of its labels, and several persons each of them
         let is = || {
-            let labels = || typed.iter().filter(|t| t.key.eq_ignore_ascii_case(&c.key)).flat_map(Property::labels);
-            a == b || ord == Some(std::cmp::Ordering::Equal) || labels().any(|l| l.to_lowercase() == b)
+            let mut labels = typed.iter().filter(|t| t.key.eq_ignore_ascii_case(&c.key)).flat_map(Property::labels);
+            a == b || ord == Some(std::cmp::Ordering::Equal) || labels.any(|l| l.to_lowercase() == b)
         };
         match c.op {
             "=" => is(),

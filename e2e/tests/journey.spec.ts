@@ -2383,6 +2383,80 @@ test('a multi-select property takes several labels, and a board shows the page i
   await ctx.close()
 })
 
+test('a person property takes several people, in the panel and in the cells of a report', async ({ browser }) => {
+  const ctx = await browser.newContext({ storageState: ownerState })
+  const headers = { 'x-wikicraft': '1' }
+  const people: Record<string, string> = {}
+  for (const name of ['Odette Marsh', 'Lee, Quincy']) {
+    const r = await ctx.request.post('/api/users', { headers, data: { name, email: `${name.replace(/\W+/g, '.').toLowerCase()}@example.com`, password: 'correct horse battery', role: 'member' } })
+    expect(r.status()).toBe(201)
+    people[name] = (await r.json()).id
+  }
+  const create = async (title: string, parentId?: string) => {
+    const r = await ctx.request.post('/api/pages', { headers, data: { spaceKey: 'PRODUCT', title, parentId, markdown: title } })
+    expect(r.status()).toBe(201)
+    return (await r.json()).id as string
+  }
+  const report = await create('Who watches what')
+  const pump = await create('Pump station', report)
+  const valve = await create('Valve block', report)
+  await ctx.request.put(`/api/pages/${valve}/properties`, { headers, data: { properties: [{ key: 'Observers', type: 'user', value: people['Odette Marsh'] }] } })
+  await ctx.request.put(`/api/pages/${report}/content`, { headers, data: { content: { type: 'doc', content: [{ type: 'macro', attrs: { name: 'detailssummary', params: { parent: '@self' } } }] } } })
+  const observers = async (id: string) => (await (await ctx.request.get(`/api/pages/${id}/properties`)).json()).properties[0].value
+
+  const page = await ctx.newPage()
+  await page.goto(`/pages/${pump}`)
+  await page.getByRole('button', { name: 'More' }).click()
+  await page.getByText('Add property').click()
+  await page.getByLabel('Property name').fill('Observers')
+  await expect(page.getByLabel('Property type')).toHaveValue('user')
+  const props = page.getByRole('table', { name: 'Page properties' })
+  const search = props.getByLabel('Search people')
+  const found = props.getByRole('listbox', { name: 'People' }).getByRole('option')
+  await search.fill('quincy')
+  await found.filter({ hasText: 'Lee, Quincy' }).click()
+  await expect(search).toBeFocused()
+  await search.fill('odette')
+  await expect(found).toHaveCount(1)
+  await search.press('Enter')
+  await expect(props.locator('.prop-labels .prop-person')).toHaveText([/Lee, Quincy/, /Odette Marsh/])
+  // nobody is offered twice
+  await search.fill('odette')
+  await expect(found).toHaveCount(0)
+  await search.fill('')
+  await props.getByRole('button', { name: 'Save' }).click()
+  await expect(props.getByRole('link')).toHaveText([/Lee, Quincy/, /Odette Marsh/])
+  expect(await observers(pump)).toEqual([people['Lee, Quincy'], people['Odette Marsh']])
+
+  // the cell of a report: one more, then one less
+  await page.goto(`/pages/${report}`)
+  const cell = (title: string) => page.getByRole('row', { name: title }).getByRole('cell').nth(1)
+  await expect(cell('Pump station').getByRole('link')).toHaveCount(2, { timeout: 20_000 })
+  await page.getByRole('button', { name: 'Change Observers of “Valve block”' }).click()
+  const editor = page.getByRole('dialog', { name: 'Observers' })
+  await editor.getByLabel('Search people').fill('quincy')
+  await editor.getByRole('option', { name: 'Lee, Quincy' }).click()
+  await editor.getByLabel('Search people').press('Enter')
+  await expect(editor).toHaveCount(0)
+  await expect(cell('Valve block').getByRole('link')).toHaveText([/Odette Marsh/, /Lee, Quincy/])
+  await page.getByRole('button', { name: 'Change Observers of “Valve block”' }).click()
+  await editor.getByRole('button', { name: 'Remove Odette Marsh' }).click()
+  await page.getByPlaceholder('Untitled').click()
+  await expect(editor).toHaveCount(0)
+  await expect(cell('Valve block').getByRole('link')).toHaveText([/Lee, Quincy/])
+  expect(await observers(valve)).toBe(people['Lee, Quincy'])
+
+  // on a board a page is in the column of each person
+  await ctx.request.put(`/api/pages/${report}/content`, { headers, data: { content: { type: 'doc', content: [{ type: 'macro', attrs: { name: 'detailssummary', params: { parent: '@self', group: 'Observers' } } }] } } })
+  await page.reload()
+  const column = (name: string) => page.getByRole('region', { name, exact: true })
+  await expect(column('Lee, Quincy')).toContainText('Pump station', { timeout: 20_000 })
+  await expect(column('Lee, Quincy')).toContainText('Valve block')
+  await expect(column('Odette Marsh')).toContainText('Pump station')
+  await expect(column('Odette Marsh')).not.toContainText('Valve block')
+  await ctx.close()
+})
+
 test('properties are changed in the cells of a report, and pages added below it', async ({ browser }) => {
   const ctx = await browser.newContext({ storageState: ownerState })
   const headers = { 'x-wikicraft': '1' }
@@ -2472,7 +2546,7 @@ test('properties are changed in the cells of a report, and pages added below it'
   await page.unroute('**/api/pages/*/properties')
   // a person who isn't picked yet doesn't replace the one there, and typing goes to the labels' input
   await cell('First run', 6).locator('.cell-edit').click({ force: true })
-  await editor.getByRole('button', { name: 'Pick someone else' }).click()
+  await editor.getByRole('button', { name: /^Remove / }).click()
   await expect(editor.getByLabel('Search people')).toBeFocused()
   await editor.getByLabel('Search people').fill('zzz')
   await editor.getByLabel('Search people').press('Enter')

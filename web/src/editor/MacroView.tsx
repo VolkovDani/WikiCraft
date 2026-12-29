@@ -166,11 +166,12 @@ function BoardTag({ text, color, dot }: { text: string; color?: string; dot?: bo
 
 const parts = (text: string) => text.split(/,\s+/).map((p) => p.trim()).filter(Boolean)
 
-const isMultiSelect = (rows: ReportRow[], col: string) => rows.some((r) => find(r.values, col)?.type === 'multiselect')
+/** Is it a multi-select, or a property with several persons on a page? */
+const holdsSeveral = (rows: ReportRow[], col: string) => rows.some((r) => find(r.values, col)?.type === 'multiselect' || find(r.values, col)?.people)
 
-/** Does this property hold lists of labels: a multi-select, or text like `Ann, Ben`? */
+/** Does this property hold lists: a multi-select, several persons, or text like `Ann, Ben`? */
 function isList(rows: ReportRow[], col: string) {
-  if (isMultiSelect(rows, col)) return true
+  if (holdsSeveral(rows, col)) return true
   let several = false
   for (const r of rows) {
     const kind = find(r.values, col)?.type
@@ -189,6 +190,7 @@ type LabelColors = (property: string, value: string) => string | undefined
 function ReportValue({ row, col, list, short, colors }: { row: ReportRow; col: string; list: boolean; short?: boolean; colors: LabelColors }) {
   const prop = find(row.values, col)
   const text = find(row.properties, col) ?? ''
+  if (text && prop?.type === 'user') return <PropertyValue prop={prop} />
   if (text && prop?.type === 'select') return <BoardTag text={text} color={colors(col, text)} />
   if (text && (list || (short && (!prop || prop.type === 'text') && parts(text).every((p) => p.length <= 32)))) return <>{parts(text).map((p, i) => <BoardTag key={i} text={p} color={colors(col, p)} />)}</>
   return prop && prop.value !== null ? <PropertyValue prop={prop} /> : <>{text}</>
@@ -205,6 +207,9 @@ const NO_VALUE = '@none'
 /** The columns a page is in: one, or one for each label of a list. */
 function valuesOf(r: ReportRow, group: string, list: boolean) {
   const text = find(r.properties, group) ?? ''
+  const prop = find(r.values, group)
+  // not from the text: a name can have a comma
+  if (text && prop?.type === 'user') return prop.people?.filter((name) => name !== null) ?? [text]
   return list && text ? parts(text) : [text]
 }
 
@@ -509,6 +514,7 @@ function CellEditor({ cell, name, type, initial, suggestions, colorOf, onSave, o
         type={type}
         value={value}
         label={label}
+        people={initial?.people}
         suggestions={suggestions}
         onChange={(v, l) => { setValue(v); setLabel(l ?? null) }}
         onPick={(v) => void save(v)}
@@ -1029,7 +1035,7 @@ function ViewSettings({ view, source, known, rows, onChange, onSource, onRemove 
           })}
           <div className="view-menu-body">
             <div className="row" style={{ gap: 6 }}>
-              <select className="select" aria-label={tr('Property')} value={cond.key} onChange={(e) => setCond({ ...cond, key: e.target.value, op: isList(rows, e.target.value) && !isMultiSelect(rows, e.target.value) ? '~' : '=' })}>
+              <select className="select" aria-label={tr('Property')} value={cond.key} onChange={(e) => setCond({ ...cond, key: e.target.value, op: isList(rows, e.target.value) && !holdsSeveral(rows, e.target.value) ? '~' : '=' })}>
                 <option value="">{tr('Property')}</option>
                 {options(cond.key)}
               </select>

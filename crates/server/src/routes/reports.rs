@@ -295,13 +295,13 @@ fn labels_in(text: &str) -> Vec<&str> {
     text.split(", ").map(str::trim).filter(|v| !v.is_empty()).collect()
 }
 
-/// Does a property hold lists of labels: a multi-select, or text like `Ann, Ben`? (as `isList`
-/// in the web app)
-fn is_list(rows: &[(String, Option<&str>)]) -> bool {
-    if rows.iter().any(|(_, kind)| *kind == Some("multiselect")) {
+/// Does a property hold lists: a multi-select, several persons, or text like `Ann, Ben`? (as
+/// `isList` in the web app)
+fn is_list(rows: &[(String, Option<&Property>)]) -> bool {
+    if rows.iter().any(|(_, typed)| typed.is_some_and(Property::is_list)) {
         return true;
     }
-    let plain = rows.iter().all(|(text, kind)| kind.is_none_or(|k| k == "text") && labels_in(text).iter().all(|v| v.chars().count() <= 60));
+    let plain = rows.iter().all(|(text, typed)| typed.is_none_or(|t| t.kind == "text") && labels_in(text).iter().all(|v| v.chars().count() <= 60));
     plain && rows.iter().any(|(text, _)| labels_in(text).len() > 1)
 }
 
@@ -321,18 +321,24 @@ fn group_rows(rows: Vec<PropertyRow>, by: &str, first: &[String], hidden: &[Stri
         first.pop();
     }
     let hidden: Vec<String> = hidden.iter().map(|v| name(v)).collect();
-    let values: Vec<(String, Option<&str>)> = rows
+    let values: Vec<(String, Option<&Property>)> = rows
         .iter()
         .map(|(_, props, typed)| {
             let text = props.iter().find(|(k, _)| k.eq_ignore_ascii_case(by)).map(|(_, v)| v.clone()).unwrap_or_default();
-            (text, typed.iter().find(|t| t.key.eq_ignore_ascii_case(by)).map(|t| t.kind.as_str()))
+            (text, typed.iter().find(|t| t.key.eq_ignore_ascii_case(by)))
         })
         .collect();
     let list = is_list(&values);
     let places: Vec<_> = values
         .iter()
-        .map(|(text, _)| {
-            let groups = if list && !text.is_empty() { labels_in(text) } else { vec![text.as_str()] };
+        .map(|(text, typed)| {
+            let groups = match typed {
+                _ if !list || text.is_empty() => vec![text.as_str()],
+                // a name can have a comma
+                Some(t) if t.is_list() => t.labels(),
+                Some(t) if t.kind == "user" => vec![text.as_str()],
+                _ => labels_in(text),
+            };
             let shown = groups.into_iter().map(name).filter(|v| !hidden.contains(v));
             // the value itself keeps `Sprint 1` and `Sprint 01` apart
             shown.map(|v| (first.iter().position(|f| *f == v).unwrap_or(first.len()), v.is_empty(), natural_key(&v), v)).min()
@@ -735,7 +741,7 @@ pub async fn snapshot(
                         std::iter::once((r.title.clone(), link(r.id)))
                             .chain(columns.iter().map(|c| {
                                 let text = props.iter().find(|(k, _)| k.eq_ignore_ascii_case(c)).map(|(_, v)| v.clone()).unwrap_or_default();
-                                // web addresses, people and visible pages stay links
+                                // web addresses, a person and visible pages stay links; a cell has one target
                                 let target = typed.iter().find(|t| t.key.eq_ignore_ascii_case(c)).and_then(|t| {
                                     let v = t.value.as_ref()?.as_str()?;
                                     match t.kind.as_str() {

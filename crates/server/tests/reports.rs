@@ -353,15 +353,21 @@ async fn typed_page_properties_panel_search_and_reports() {
     let (_, groups) = app.post(&owner, "/pages", json!({"spaceKey": "PRJ", "title": "Groups"})).await;
     let groups = groups["id"].as_str().unwrap();
     let long = "A long sentence about a place, which no one who reads it would take for a list of several labels";
-    for (title, crew, sprint, place) in [
-        ("Lyra", vec!["Ann", "Ben"], "Sprint 1", "Rome, Oslo"),
-        ("Mensa", vec![], "Sprint 01", "Bern"),
-        ("Norma", vec!["Ben"], "Sprint 1", long),
-        ("Orion", vec!["Cara"], "Sprint 01", "Oslo"),
+    // a name with a comma is one person, not two
+    let (st, lee) =
+        app.post(&owner, "/users", json!({"email": "lee@acme.test", "name": "Lee, Joanna", "password": "correct horse battery", "role": "member"})).await;
+    assert_eq!(st, 201, "{lee}");
+    let lee = lee["id"].as_str().unwrap();
+    for (title, crew, pair, sprint, place) in [
+        ("Lyra", vec!["Ann", "Ben"], json!([lee, member_id]), "Sprint 1", "Rome, Oslo"),
+        ("Mensa", vec![], json!(null), "Sprint 01", "Bern"),
+        ("Norma", vec!["Ben"], json!(member_id), "Sprint 1", long),
+        ("Orion", vec!["Cara"], json!(guest_id), "Sprint 01", "Oslo"),
     ] {
         let (_, pg) = app.post(&owner, "/pages", json!({"spaceKey": "PRJ", "title": title, "parentId": groups})).await;
         let properties = json!({"properties": [
             {"key": "Crew", "type": "multiselect", "value": crew},
+            {"key": "Pair", "type": "user", "value": pair},
             {"key": "Sprint", "type": "select", "value": sprint},
             {"key": "Place", "type": "text", "value": place},
         ]});
@@ -375,6 +381,8 @@ async fn typed_page_properties_panel_search_and_reports() {
         ("Crew", "@none, Cara", "", vec!["Mensa", "Orion", "Lyra", "Norma"]),
         ("Sprint", "", "", vec!["Mensa", "Orion", "Lyra", "Norma"]),
         ("Place", "Oslo", "", vec!["Orion", "Norma", "Mensa", "Lyra"]),
+        ("Pair", "gus, rita", "", vec!["Orion", "Lyra", "Norma", "Mensa"]),
+        ("Pair", "", "rita", vec!["Orion", "Lyra", "Mensa"]),
     ] {
         let params = json!({"parent": "@self", "group": group, "groupValues": values, "groupHidden": hidden, "headings": "Place, Sprint, Crew"});
         let (st, r) = app.put(&owner, &format!("/pages/{groups}/content"), report(params)).await;
@@ -392,7 +400,7 @@ async fn typed_page_properties_panel_search_and_reports() {
         let mut columns = vec!["Page", "Place", "Sprint", "Crew"];
         columns.retain(|c| *c != group);
         columns.insert(1, group);
-        assert_eq!(found(&["Page", "Place", "Sprint", "Crew"]), columns);
+        assert_eq!(found(&["Page", "Place", "Sprint", "Crew", "Pair"]), columns);
     }
 
     // with a label, the Confluence-style report keeps working alongside typed properties
@@ -625,6 +633,78 @@ async fn multi_select_properties() {
         ("property[Team] in (cyd, dee)", vec!["Borealis", "Cassini"]),
         ("property[Team] = anna", vec![]),
         ("property[Team] ~ anna", vec!["Apollo"]),
+    ] {
+        let (st, r) = app.get(&owner, &format!("/reports/pages?cql={}", urlencode(cql))).await;
+        assert_eq!(st, 200, "{r}");
+        let rows = if r.is_array() { &r } else { &r["pages"] };
+        assert_eq!(titles(rows, |r| &r["title"]), want, "{cql}");
+    }
+}
+
+/// A person property with several people: found, filtered and grouped by each of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn properties_with_several_people() {
+    let app = common::spawn().await;
+    let owner = app.setup().await;
+    let (_, rita) = app.user(&owner, "rita@acme.test", "member").await;
+    let (_, ben) = app.user(&owner, "ben@acme.test", "member").await;
+    let lee = json!({"email": "lee@acme.test", "name": "Lee, Joanna", "password": "correct horse battery", "role": "member"});
+    let (st, lee) = app.post(&owner, "/users", lee).await;
+    assert_eq!(st, 201, "{lee}");
+    app.post(&owner, "/spaces", json!({"key": "PRJ", "name": "Projects"})).await;
+    let mut ids = std::collections::HashMap::new();
+    for title in ["Apollo", "Borealis", "Cassini"] {
+        let (_, page) = app.post(&owner, "/pages", json!({"spaceKey": "PRJ", "title": title})).await;
+        ids.insert(title, page["id"].as_str().unwrap().to_string());
+    }
+    let crew = |title: &str, value: Value| {
+        let path = format!("/pages/{}/properties", ids[title]);
+        let (app, owner) = (&app, &owner);
+        async move { app.put(owner, &path, json!({"properties": [{"key": "Crew", "type": "user", "value": value}]})).await }
+    };
+
+    // in the order given, nobody twice
+    let (st, r) = crew("Apollo", json!([rita, ben, rita])).await;
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(r["properties"][0], json!({"key": "Crew", "type": "user", "value": [rita, ben], "label": "rita, ben", "people": ["rita", "ben"]}));
+    // one person is the same in a list and alone
+    for one in [json!([ben]), json!(ben)] {
+        let (_, r) = crew("Borealis", one).await;
+        assert_eq!(r["properties"][0], json!({"key": "Crew", "type": "user", "value": ben, "label": "ben"}));
+    }
+    let (st, r) = crew("Cassini", json!([])).await;
+    assert_eq!((st, &r["properties"][0]["value"]), (200, &Value::Null));
+    for (bad, why) in [(json!([ben, ids["Apollo"]]), "not a person"), (json!(["ben"]), "a name"), (json!([1]), "a number"), (json!(vec![&ben; 51]), "too many")]
+    {
+        assert_eq!(crew("Cassini", bad).await.0, 400, "{why}");
+    }
+
+    crew("Cassini", json!([lee["id"], rita])).await;
+
+    let titles = |rows: &Value, title: fn(&Value) -> &Value| {
+        let mut t: Vec<String> = rows.as_array().unwrap().iter().map(|r| title(r).as_str().unwrap().to_string()).collect();
+        t.sort();
+        t
+    };
+    for (filter, want) in [
+        ("Crew = Ben", vec!["Apollo", "Borealis"]),
+        ("Crew = rita", vec!["Apollo", "Cassini"]),
+        ("Crew != rita", vec!["Borealis"]),
+        ("Crew = rit", vec![]),
+        ("Crew = Lee, Joanna", vec!["Cassini"]),
+        ("Crew = Joanna", vec![]),
+    ] {
+        let (_, r) = app.get(&owner, &format!("/reports/properties?spaces=PRJ&where={}", urlencode(filter))).await;
+        assert_eq!(titles(&r["rows"], |r| &r["page"]["title"]), want, "{filter}");
+    }
+    let (_, r) = app.get(&owner, "/reports/properties?spaces=PRJ").await;
+    let apollo = r["rows"].as_array().unwrap().iter().find(|x| x["page"]["title"] == "Apollo").unwrap();
+    assert_eq!(apollo["properties"]["Crew"], "rita, ben");
+    for (cql, want) in [
+        ("property[Crew] = ben", vec!["Apollo", "Borealis"]),
+        ("property[Crew] in (rita)", vec!["Apollo", "Cassini"]),
+        ("property[Crew] = \"Lee, Joanna\"", vec!["Cassini"]),
+        ("property[Crew] = joanna", vec![]),
     ] {
         let (st, r) = app.get(&owner, &format!("/reports/pages?cql={}", urlencode(cql))).await;
         assert_eq!(st, 200, "{r}");

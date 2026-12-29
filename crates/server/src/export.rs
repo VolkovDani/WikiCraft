@@ -601,6 +601,8 @@ fn markdown_page(pg: &Page, doc: &Node) -> String {
             .map(|pr| {
                 let v = match (pr.kind.as_str(), &pr.value) {
                     ("number" | "multiselect", Some(v)) => v.clone(),
+                    // several persons are a list of their names
+                    ("user", _) if pr.is_list() => json!(pr.labels()),
                     _ => Value::String(pr.display()),
                 };
                 format!("{}: {v}", Value::String(pr.key.clone()))
@@ -682,7 +684,7 @@ fn html_page(lang: &str, pg: &Page, doc: &Node, file: &str, by_id: &HashMap<Uuid
 
 /// Page properties from a backup: people and pages that don't exist here become text.
 async fn restore_properties(state: &AppState, ws: Uuid, page: Uuid, props: &[BackupProperty], page_ids: &HashMap<Uuid, Uuid>) -> anyhow::Result<()> {
-    let id_of = |v: &Option<Value>| v.as_ref().and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok());
+    use crate::routes::properties::{ids_in, people_value};
     let mut seen = HashSet::new();
     for (i, pr) in props.iter().take(50).enumerate() {
         let key = crate::routes::properties::clean_key(&pr.key);
@@ -691,18 +693,23 @@ async fn restore_properties(state: &AppState, ws: Uuid, page: Uuid, props: &[Bac
         }
         let as_text = |t: &str| ("text".to_string(), (!t.is_empty()).then(|| Value::String(t.to_string())), t.to_string());
         let (kind, value, text) = match pr.kind.as_str() {
-            "user" => match id_of(&pr.value) {
-                Some(id) => {
-                    let name: Option<String> =
-                        sqlx::query_scalar("SELECT name FROM users WHERE id = $1 AND workspace_id = $2").bind(id).bind(ws).fetch_optional(&state.db).await?;
-                    match name {
-                        Some(n) => ("user".into(), pr.value.clone(), n),
-                        None => as_text(&pr.text),
-                    }
+            "user" => {
+                let ids = ids_in(pr.value.as_ref());
+                let people: Vec<(Uuid, String)> =
+                    sqlx::query_as("SELECT id, name FROM users WHERE id = ANY($1) AND workspace_id = $2 ORDER BY array_position($1, id)")
+                        .bind(&ids)
+                        .bind(ws)
+                        .fetch_all(&state.db)
+                        .await?;
+                // with somebody unknown here, the text keeps all the names
+                if !ids.is_empty() && people.len() == ids.len() {
+                    let (value, text) = people_value(&people);
+                    ("user".into(), value, text)
+                } else {
+                    as_text(&pr.text)
                 }
-                None => as_text(&pr.text),
-            },
-            "page" => match id_of(&pr.value).and_then(|id| page_ids.get(&id)) {
+            }
+            "page" => match ids_in(pr.value.as_ref()).first().and_then(|id| page_ids.get(id)) {
                 Some(new) => ("page".into(), Some(Value::String(new.to_string())), String::new()),
                 None => as_text(&pr.text),
             },

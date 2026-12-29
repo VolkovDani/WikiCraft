@@ -146,7 +146,8 @@ Properties are typed fields above the page body: *Status*, *Owner*, *Due date* a
 (…) → Add property** adds one; pick a type: text, select, multi-select, number, date, person, web
 address or page. A name already used in the space brings its type along, and select properties
 offer the values used before. A multi-select holds several values: Enter or a comma adds the one
-you typed. Click a property's name to change or remove it. Properties are searchable, copied with
+you typed. A person property takes one person or several: search for a name and click it, or press
+Enter for the first one found. Click a property's name to change or remove it. Properties are searchable, copied with
 the page, and part of exports (a table in HTML, front matter in Markdown).
 
 `/properties` inserts a **properties report**: a table of the pages in this space and their
@@ -157,7 +158,7 @@ pages with certain labels.
 
 As a **board**, the report has a column for each value of a property, such as *Status*. Drag a
 card to another column, or use its **…** menu, to give the page that value; this is only offered
-for pages you may edit. A property that holds several values (a multi-select, or text like `Ann,
+for pages you may edit. A property that holds several values (a multi-select, several persons, or text like `Ann,
 Ben`) puts the page in the column of each. Columns can be moved, hidden and coloured, and *New page* in a column adds a page
 with that value when the board shows the pages below this one.
 

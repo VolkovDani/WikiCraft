@@ -196,13 +196,20 @@ components:
         type:
           $ref: '#/components/schemas/PropertyType'
         value:
-          description: string, number, list of strings (the labels of a multiselect) or null (user and page properties hold
-            ids)
+          description: string, number, list of strings (the labels of a multiselect, the ids of several persons) or null (user
+            and page properties hold ids)
         label:
           type:
           - string
           - 'null'
-          description: the person's name or the linked page's title, when visible
+          description: the person's name or the linked page's title, when visible; the names of several persons in one text
+        people:
+          type: array
+          items:
+            type:
+            - string
+            - 'null'
+          description: 'only for several persons: the name of each, null when gone'
     Page:
       type: object
       properties:

@@ -97,7 +97,7 @@ async fn whiteboard_backup_keeps_editable_scene_and_preview() {
 async fn export_and_restore_a_space() {
     let app = common::spawn().await;
     let owner = app.setup().await;
-    let (member, _) = app.user(&owner, "mia@acme.test", "member").await;
+    let (member, member_id) = app.user(&owner, "mia@acme.test", "member").await;
 
     // Home → Guide → Setup (with an image), Home → Secret (restricted), plus a label and a comment
     let (_, sp) = app.post(&owner, "/spaces", json!({"key": "DOC", "name": "Docs", "description": "Team docs"})).await;
@@ -137,7 +137,8 @@ async fn export_and_restore_a_space() {
                 {"key": "Reviewer", "type": "user", "value": me["user"]["id"]},
                 {"key": "Next", "type": "page", "value": setup},
                 {"key": "Spec", "type": "url", "value": "https://example.com/spec"},
-                {"key": "Team", "type": "multiselect", "value": ["Ann", "Ben"]}
+                {"key": "Team", "type": "multiselect", "value": ["Ann", "Ben"]},
+                {"key": "Pair", "type": "user", "value": [member_id, me["user"]["id"]]}
             ]}),
         )
         .await;
@@ -198,7 +199,7 @@ async fn export_and_restore_a_space() {
     assert!(text.contains("Setup-%20step%201-2.md#install"), "{text}");
     assert!(
         text.contains(
-            "properties: {\"Status\": \"Draft\", \"Effort\": 3, \"Due\": \"2026-12-01\", \"Reviewer\": \"Owner\", \"Next\": \"Setup: step 1/2\", \"Spec\": \"https://example.com/spec\", \"Team\": [\"Ann\",\"Ben\"]}\n"
+            "properties: {\"Status\": \"Draft\", \"Effort\": 3, \"Due\": \"2026-12-01\", \"Reviewer\": \"Owner\", \"Next\": \"Setup: step 1/2\", \"Spec\": \"https://example.com/spec\", \"Team\": [\"Ann\",\"Ben\"], \"Pair\": [\"mia\",\"Owner\"]}\n"
         ),
         "{text}"
     );
@@ -217,7 +218,16 @@ async fn export_and_restore_a_space() {
     assert!(labels.to_string().contains("howto"), "labels come back from front matter: {labels}");
     let types: Vec<(String, String)> =
         g["properties"].as_array().unwrap().iter().map(|p| (p["key"].as_str().unwrap().into(), p["type"].as_str().unwrap().into())).collect();
-    let want = [("Status", "text"), ("Effort", "number"), ("Due", "date"), ("Reviewer", "text"), ("Next", "text"), ("Spec", "url"), ("Team", "multiselect")];
+    let want = [
+        ("Status", "text"),
+        ("Effort", "number"),
+        ("Due", "date"),
+        ("Reviewer", "text"),
+        ("Next", "text"),
+        ("Spec", "url"),
+        ("Team", "multiselect"),
+        ("Pair", "multiselect"),
+    ];
     assert_eq!(types, want.map(|(k, t)| (k.to_string(), t.to_string())), "properties come back from front matter (types inferred)");
     let (_, s) = app.get(&owner, &format!("/pages/{md_setup}")).await;
     assert!(s["content"].to_string().contains("/api/attachments/"), "image re-imported as attachment");
@@ -261,6 +271,8 @@ async fn export_and_restore_a_space() {
     assert!(g["content"].to_string().contains(&format!("/pages/{r_setup}#install")), "links point at the restored page");
     let team = g["properties"].as_array().unwrap().iter().find(|p| p["key"] == "Team").unwrap();
     assert_eq!((&team["type"], &team["value"]), (&json!("multiselect"), &json!(["Ann", "Ben"])));
+    let pair = g["properties"].as_array().unwrap().iter().find(|p| p["key"] == "Pair").unwrap();
+    assert_eq!((&pair["type"], &pair["value"]), (&json!("user"), &json!([member_id, owner_id])), "several persons, in their order");
     let (_, found) = app.get(&owner, "/reports/properties?spaces=DOC2&where=Team%20%3D%20ben").await;
     assert_eq!(found["rows"][0]["page"]["title"], "Guide", "restored labels are found: {found}");
     let (_, labels) = app.get(&owner, &format!("/pages/{r_guide}/labels")).await;
