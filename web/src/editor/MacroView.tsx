@@ -1218,7 +1218,7 @@ function TaskFilter({ params, status, onSave }: { params: Params; status: string
       <label className="field">
         <span>{tr('Tasks')}</span>
         <select className="select" value={st} onChange={(e) => setSt(e.target.value)}>
-          <option value="open">{tr('Open')}</option>
+          <option value="open">{tr('Open [[task filter]]')}</option>
           <option value="done">{tr('Completed')}</option>
           <option value="all">{tr('All')}</option>
         </select>
