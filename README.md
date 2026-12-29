@@ -50,7 +50,7 @@ life (2029-03-28).
 
 **Interface and administration**
 
-- English, German, French and Turkish ([translating](docs/translating.md)); light, dark and high-contrast themes; mobile layout; checked against WCAG 2.2 AA
+- English, German, French, Russian and Turkish ([translating](docs/translating.md)); light, dark and high-contrast themes; mobile layout; checked against WCAG 2.2 AA
 - Workspace name, logo, accent colour, date format, time zone and default language; announcement banner; feature switches; attachment limits and blocked file types; usage overview; space administration
 
 Documentation: [user guide](docs/user-guide.md) · [admin guide](docs/admin-guide.md) ·
