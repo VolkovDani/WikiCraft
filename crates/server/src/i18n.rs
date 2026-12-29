@@ -19,6 +19,7 @@ const CATALOGS: &[(&str, &str)] = &[
     ("de", include_str!("../../../web/src/locales/de.json")),
     ("de-x-sie", include_str!("../../../web/src/locales/de-x-sie.json")),
     ("fr", include_str!("../../../web/src/locales/fr.json")),
+    ("ru", include_str!("../../../web/src/locales/ru.json")),
 ];
 
 type Catalog = HashMap<String, Value>;
@@ -62,6 +63,14 @@ fn plural(lang: &str, n: i64) -> &'static str {
         "fr" if n == 0 || n == 1 => "one",
         "fr" if n != 0 && n % 1_000_000 == 0 => "many",
         "fr" => "other",
+        "ru" => {
+            let n = n.unsigned_abs();
+            match (n % 10, n % 100) {
+                (1, last_two) if last_two != 11 => "one",
+                (2..=4, last_two) if !(12..=14).contains(&last_two) => "few",
+                _ => "many",
+            }
+        }
         _ if n == 1 => "one",
         _ => "other",
     }
@@ -99,7 +108,7 @@ pub fn tr_n(lang: &str, key: &str, count: i64, vars: &[(&str, &str)]) -> String 
 pub fn date(lang: &str, d: chrono::NaiveDate, long: bool) -> String {
     use chrono::Datelike;
     let lang = if lang == "de-x-sie" { "de" } else { lang };
-    const MONTHS: [(&str, [&str; 12], [&str; 12]); 3] = [
+    const MONTHS: [(&str, [&str; 12], [&str; 12]); 4] = [
         (
             "en",
             ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
@@ -115,11 +124,17 @@ pub fn date(lang: &str, d: chrono::NaiveDate, long: bool) -> String {
             ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."],
             ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"],
         ),
+        (
+            "ru",
+            ["янв.", "февр.", "мар.", "апр.", "мая", "июн.", "июл.", "авг.", "сент.", "окт.", "нояб.", "дек."],
+            ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"],
+        ),
     ];
     let (_, short, full) = MONTHS.iter().find(|(code, _, _)| *code == lang).unwrap_or(&MONTHS[0]);
     let month = if long { full } else { short }[d.month0() as usize];
     match lang {
         "de" => format!("{}. {month} {}", d.day(), d.year()),
+        "ru" => format!("{} {month} {} г.", d.day(), d.year()),
         _ => format!("{} {month} {}", d.day(), d.year()),
     }
 }
@@ -189,6 +204,12 @@ mod tests {
         assert_eq!(tr_n("de", "The invitation is valid for {count} days.", 7, &[]), "Die Einladung ist 7 Tage gültig.");
         assert_eq!(plural("fr", 0), "one");
         assert_eq!(plural("fr", 2_000_000), "many");
+        let invitation = "The invitation is valid for {count} days.";
+        assert_eq!(tr_n("ru", invitation, 21, &[]), "Приглашение действительно 21 день.");
+        assert_eq!(tr_n("ru", invitation, 22, &[]), "Приглашение действительно 22 дня.");
+        assert_eq!(tr_n("ru", invitation, 11, &[]), "Приглашение действительно 11 дней.");
+        assert_eq!(plural("ru", -14), "many");
+        assert_eq!(plural("ru", 0), "many");
     }
 
     #[test]
@@ -198,6 +219,8 @@ mod tests {
         assert_eq!(date("de", d, true), "7. Dezember 2026");
         assert_eq!(date("de-x-sie", d, true), date("de", d, true));
         assert_eq!(date("fr", d, false), "7 déc. 2026");
+        assert_eq!(date("ru", d, false), "7 дек. 2026 г.");
+        assert_eq!(date("ru", d, true), "7 декабря 2026 г.");
         assert_eq!(date("xx", d, true), "7 December 2026");
     }
 
@@ -210,5 +233,6 @@ mod tests {
         assert_eq!(from_accept_language(None), None);
         assert_eq!(supported("FR"), Some("fr"));
         assert_eq!(supported("DE-X-SIE"), Some("de-x-sie"));
+        assert_eq!(from_accept_language(Some("ru-RU,ru;q=0.9,en;q=0.8")), Some("ru"));
     }
 }
