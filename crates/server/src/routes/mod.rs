@@ -90,6 +90,7 @@ pub fn router(state: AppState) -> Router {
         .route("/me/preferences", get(account::get_preferences).put(account::put_preferences))
         .route("/me/space", get(spaces::my_space).post(spaces::create_my_space))
         .route("/users/invite", post(account::invite))
+        .route("/users/{id}/invite", axum::routing::delete(account::cancel_invite))
         .route("/admin/mail", get(account::mail_status))
         .route("/admin/mail/test", post(account::mail_test))
         .route("/auth/sso/{id}/login", get(crate::sso::oidc::sso_login))

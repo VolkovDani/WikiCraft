@@ -2,7 +2,7 @@
 //! admin mail check.
 
 use axum::Json;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
@@ -230,6 +230,61 @@ pub async fn invite_info(State(state): State<AppState>, Query(q): Query<TokenQue
     Ok(Json(json!({ "email": email, "name": name, "workspace": workspace, "passwordLogin": !state.config.disable_password_login })))
 }
 
+/// `DELETE /api/users/{id}/invite` (admins) — takes back an invitation nobody accepted yet: its
+/// links stop working and the account goes. Someone the wiki already names (as an author after
+/// an import, in a page restriction, a page property or a mention) stays as a name without an account, address and permissions, so
+/// that these places still say who is meant. An imported author goes back to being one.
+pub async fn cancel_invite(State(state): State<AppState>, CurrentUser(admin): CurrentUser, Path(id): Path<Uuid>) -> ApiResult<StatusCode> {
+    require_admin(&admin)?;
+    let mut tx = state.db.begin().await?;
+    let found: Option<(String, Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT status, email, external_ref FROM users WHERE id = $1 AND workspace_id = $2 FOR UPDATE")
+            .bind(id)
+            .bind(admin.workspace_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let (status, email, external_ref) = found.ok_or(ApiError::NotFound("user"))?;
+    if status != "invited" {
+        return Err(ApiError::bad("only an invitation that wasn't accepted yet can be cancelled"));
+    }
+    let imported = external_ref.is_some();
+    let keep = imported
+        || sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM page_restrictions WHERE subject_type = 'user' AND subject_id = $1)
+                 OR EXISTS (SELECT 1 FROM page_properties WHERE kind = 'user' AND value::text LIKE $2)
+                 OR EXISTS (SELECT 1 FROM pages WHERE workspace_id = $3 AND ($1 IN (created_by, updated_by, owner_id) OR content::text LIKE $2))
+                 OR EXISTS (SELECT 1 FROM page_versions WHERE created_by = $1)
+                 OR EXISTS (SELECT 1 FROM comments WHERE author_id = $1)
+                 OR EXISTS (SELECT 1 FROM attachments WHERE created_by = $1)
+                 OR EXISTS (SELECT 1 FROM comments c JOIN pages p ON p.id = c.page_id WHERE p.workspace_id = $3 AND c.content::text LIKE $2)",
+        )
+        .bind(id)
+        .bind(format!("%{id}%"))
+        .bind(admin.workspace_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if keep {
+        sqlx::query("DELETE FROM user_tokens WHERE user_id = $1").bind(id).execute(&mut *tx).await?;
+        // whoever signs in with the address of a placeholder gets its account: only imported
+        // authors keep theirs
+        sqlx::query("UPDATE users SET status = 'placeholder', role = 'member', email = CASE WHEN $2 THEN email END WHERE id = $1")
+            .bind(id)
+            .bind(imported)
+            .execute(&mut *tx)
+            .await?;
+    }
+    if !imported {
+        sqlx::query("DELETE FROM space_permissions WHERE subject_type = 'user' AND subject_id = $1").bind(id).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM group_members WHERE user_id = $1").bind(id).execute(&mut *tx).await?;
+    }
+    if !keep {
+        sqlx::query("DELETE FROM users WHERE id = $1").bind(id).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    audit::log(&state, admin.workspace_id, Some(admin.id), "user.invite_cancelled", Some("user"), Some(id), json!({ "email": email })).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[derive(Deserialize)]
 pub struct AcceptRequest {
     token: String,
@@ -259,12 +314,16 @@ pub async fn accept_invite(State(state): State<AppState>, headers: HeaderMap, Js
     }
     let hash = hash_password(req.password).await?;
     consume_token(&state, &req.token).await?;
-    sqlx::query("UPDATE users SET name = $2, password_hash = $3, status = 'active' WHERE id = $1 AND status = 'invited'")
+    let accepted = sqlx::query("UPDATE users SET name = $2, password_hash = $3, status = 'active' WHERE id = $1 AND status = 'invited'")
         .bind(id)
         .bind(name)
         .bind(&hash)
         .execute(&state.db)
         .await?;
+    if accepted.rows_affected() == 0 {
+        // cancelled in the meantime
+        return Err(ApiError::bad("this invitation was already used"));
+    }
     let ws: Uuid = sqlx::query_scalar("SELECT workspace_id FROM users WHERE id = $1").bind(id).fetch_one(&state.db).await?;
     audit::log(&state, ws, Some(id), "user.invite_accepted", Some("user"), Some(id), json!({})).await;
     let cookie = create_session(&state, id, &headers).await?;

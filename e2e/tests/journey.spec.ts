@@ -3604,6 +3604,27 @@ test('the cells of a row in the tables of people end on one line', async ({ brow
   await ctx.close()
 })
 
+test('an invitation that was not accepted can be cancelled', async ({ browser }) => {
+  const ctx = await browser.newContext({ storageState: ownerState })
+  const page = await ctx.newPage()
+  await page.goto('/admin/users')
+  await page.getByRole('button', { name: 'Invite / add user' }).click()
+  await page.getByLabel('E-mail', { exact: true }).fill('typo@e2e.test')
+  await page.getByRole('button', { name: 'Send invitation' }).click()
+  await page.getByRole('button', { name: 'Done' }).click()
+  const row = page.locator('table.list tr', { hasText: 'typo@e2e.test' })
+  page.once('dialog', (d) => d.dismiss())
+  await row.getByRole('button', { name: 'Cancel invitation' }).click()
+  await expect(row).toBeVisible()
+  page.once('dialog', (d) => {
+    expect(d.message()).toContain('typo@e2e.test')
+    void d.accept()
+  })
+  await row.getByRole('button', { name: 'Cancel invitation' }).click()
+  await expect(row).toHaveCount(0)
+  await ctx.close()
+})
+
 test('German defaults to Du, with Sie available as a saved language', async ({ browser }) => {
   const ctx = await browser.newContext({ storageState: ownerState, locale: 'de-DE' })
   const page = await ctx.newPage()
