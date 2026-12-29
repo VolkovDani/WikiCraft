@@ -11,6 +11,8 @@ import TemplatePicker from '../components/TemplatePicker'
 import { useToast } from '../ui'
 import { api, formatBytes, formatDate, formatDateOnly, type Attachment, type Page, type PageProperty, type PropertyData, type PropertyType } from '../api'
 import { CellEditor, PropertyValue, setProperty } from '../components/PageProperties'
+import { PropertyOptions } from '../components/PropertyOptions'
+import { autoColor, chosenColor, COLOR_NAMES, LABEL_COLORS } from '../labelColors'
 import { Popover } from '../components/Popover'
 import { LineIcon, parseSymbol } from '../icons'
 import { TableScrollbar } from './TableScrollbar'
@@ -137,31 +139,8 @@ interface ReportRow {
 /** A property by its name, in any case. */
 const find = <T,>(m: Record<string, T> | undefined, col: string): T | undefined => (m ? m[col] ?? Object.entries(m).find(([k]) => k.toLowerCase() === col.toLowerCase())?.[1] : undefined)
 
-const BOARD_COLORS = ['gray', 'brown', 'orange', 'yellow', 'green', 'blue', 'purple', 'pink', 'red']
-
-const COLOR_NAMES: Record<string, string> = { gray: tr('Grey'), brown: tr('Brown'), orange: tr('Orange'), yellow: tr('Yellow'), green: tr('Green'), blue: tr('Blue'), purple: tr('Purple'), pink: tr('Pink'), red: tr('Red') }
-
-/** Common states and the colour people expect, in the languages of the interface. */
-const STATE_COLORS: [string, RegExp][] = [
-  ['green', /^(done|completed?|closed|approved|finished|resolved|low|erledigt|fertig|abgeschlossen|geschlossen|genehmigt|gelöst|niedrig|terminée?|finie?|fermée?|approuvée?|résolue?|faible|bas(se)?)$/],
-  ['blue', /^(in progress|doing|active|started|in review|in arbeit|in bearbeitung|aktiv|begonnen|in prüfung|en cours|actif|commencée?|en révision)$/],
-  ['gray', /^(to[ -]?do|open|not started|backlog|new|planned|zu erledigen|offen|nicht begonnen|neu|geplant|à faire|ouverte?|non commencée?|nouveau|nouvelle|prévue?|planifiée?)$/],
-  ['yellow', /^(medium|waiting|on hold|paused|mittel|wartet|wartend|pausiert|moyen(ne)?|en attente|en pause)$/],
-  ['red', /^(blocked|overdue|failed|rejected|critical|high|blockiert|überfällig|fehlgeschlagen|abgelehnt|kritisch|hoch|bloquée?|en retard|échouée?|rejetée?|refusée?|critique|haute?|élevée?)$/],
-]
-
-/** Same value, same colour; common states get the colour people expect. */
-function boardColor(v: string) {
-  const s = v.toLowerCase().replace(/[^\p{L}\p{N} -]/gu, '').trim()
-  const state = STATE_COLORS.find(([, words]) => words.test(s))
-  if (state) return state[0]
-  let h = 0
-  for (const c of s) h = (h * 31 + c.charCodeAt(0)) >>> 0
-  return BOARD_COLORS[1 + (h % (BOARD_COLORS.length - 1))]
-}
-
 function BoardTag({ text, color, dot }: { text: string; color?: string; dot?: boolean }) {
-  return <span className="board-tag" data-color={color ?? boardColor(text)}>{dot && <i aria-hidden="true" />}{text}</span>
+  return <span className="board-tag" data-color={color ?? autoColor(text)}>{dot && <i aria-hidden="true" />}{text}</span>
 }
 
 const parts = (text: string) => text.split(/,\s+/).map((p) => p.trim()).filter(Boolean)
@@ -183,16 +162,17 @@ function isList(rows: ReportRow[], col: string) {
   return several
 }
 
-/** The colour of a property's value, if a board of the report sets one. */
+/** The colour of a property's value, if a view of the report sets one. */
 type LabelColors = (property: string, value: string) => string | undefined
 
 /** A property's value in a report: labels for select properties and lists. */
 function ReportValue({ row, col, list, short, colors }: { row: ReportRow; col: string; list: boolean; short?: boolean; colors: LabelColors }) {
   const prop = find(row.values, col)
   const text = find(row.properties, col) ?? ''
+  const colorOf = (value: string) => colors(col, value) ?? chosenColor(prop?.colors, value)
   if (text && (prop?.type === 'user' || prop?.type === 'file')) return <PropertyValue prop={prop} />
-  if (text && prop?.type === 'select') return <BoardTag text={text} color={colors(col, text)} />
-  if (text && (list || (short && (!prop || prop.type === 'text') && parts(text).every((p) => p.length <= 32)))) return <>{parts(text).map((p, i) => <BoardTag key={i} text={p} color={colors(col, p)} />)}</>
+  if (text && prop?.type === 'select') return <BoardTag text={text} color={colorOf(text)} />
+  if (text && (list || (short && (!prop || prop.type === 'text') && parts(text).every((p) => p.length <= 32)))) return <>{parts(text).map((p, i) => <BoardTag key={i} text={p} color={colorOf(p)} />)}</>
   return prop && prop.value !== null ? <PropertyValue prop={prop} /> : <>{text}</>
 }
 
@@ -243,25 +223,35 @@ function NewPageInput({ onAdd, onClose }: { onAdd: (title: string) => void; onCl
   )
 }
 
+/** The colour chosen for a value in the space of a page that has it. */
+const chosenIn = (rows: ReportRow[], col: string, value: string) => rows.reduce<string | undefined>((found, r) => found ?? chosenColor(find(r.values, col)?.colors, value), undefined)
+
+/** The colours chosen for values that no page of a report has, by value. */
+type Unused = Record<string, string>
+
 /** The board's columns: `first` (each may end in `:colour`), then the other values in use. */
-function boardColumns(rows: ReportRow[], group: string, first: string[]) {
+function boardColumns(rows: ReportRow[], group: string, first: string[], unused?: Unused) {
+  const colorOf = (name: string) => chosenIn(rows, group, name) ?? chosenColor(unused, name) ?? autoColor(name)
   let columns: BoardColumn[] = first.map((f) => {
-    const color = BOARD_COLORS.find((c) => f.toLowerCase().endsWith(`:${c}`))
-    const name = color ? f.slice(0, -color.length - 1).trim() : f
-    return same(name, NO_VALUE) ? { name: '', color: color ?? 'gray' } : { name, color: color ?? boardColor(name) }
+    const [, bare, given, picked] = f.match(COLUMN) ?? [f, f]
+    const [name, color] = [bare.trim(), given?.toLowerCase()]
+    if (same(name, NO_VALUE)) return { name: '', color: color ?? 'gray', own: color }
+    // all names are stored with a colour: the usual one was only picked for the view if it says so
+    const own = color === autoColor(name) && !picked ? undefined : color
+    return { name, color: own ?? colorOf(name), own }
   })
   const list = isList(rows, group)
   const values = rows.flatMap((r) => valuesOf(r, group, list))
   for (const v of [...new Set(values)].sort((a, b) => Number(!a) - Number(!b) || a.localeCompare(b, undefined, { numeric: true }))) {
-    if (!columns.some((c) => same(c.name, v))) columns = withColumn(columns, { name: v, color: v ? boardColor(v) : 'gray' })
+    if (!columns.some((c) => same(c.name, v))) columns = withColumn(columns, { name: v, color: v ? colorOf(v) : 'gray' })
   }
   return columns
 }
 
 /** The groups a view shows, each with its rows. */
-function groupRows(rows: ReportRow[], group: string, first: string[], hidden: string[], hideEmpty: boolean) {
+function groupRows(rows: ReportRow[], group: string, first: string[], hidden: string[], hideEmpty: boolean, unused?: Unused) {
   const list = isList(rows, group)
-  return boardColumns(rows, group, first)
+  return boardColumns(rows, group, first, unused)
     .map((c) => ({ ...c, rows: rows.filter((r) => valuesOf(r, group, list).some((v) => same(v, c.name))) }))
     .filter((c) => !hidden.some((h) => same(h, c.name || NO_VALUE)) && !(hideEmpty && !c.rows.length))
 }
@@ -317,7 +307,7 @@ function WideTable({ columns, children }: { columns: number; children: React.Rea
 /** A properties report as a board: a column for each value of the property `group`. Moving a
  *  card to another column gives its page that value. `first` orders the columns and can give
  *  them a colour (`Done:green`). */
-function PropertiesBoard({ rows, group, first, hidden, hideEmpty, fields, colors, addUnder, onColumns, direct, onPreview, queryKey }: { rows: ReportRow[]; group: string; first: string[]; hidden: string[]; hideEmpty: boolean; fields: string[]; colors: LabelColors; addUnder?: Page; onColumns?: (columns: BoardColumn[]) => void; direct: boolean; onPreview: (page: ReportRow['page']) => void; queryKey: unknown[] }) {
+function PropertiesBoard({ rows, group, first, unused, hidden, hideEmpty, fields, colors, addUnder, onColumns, direct, onPreview, queryKey }: { rows: ReportRow[]; group: string; first: string[]; unused?: Unused; hidden: string[]; hideEmpty: boolean; fields: string[]; colors: LabelColors; addUnder?: Page; onColumns?: (columns: BoardColumn[]) => void; direct: boolean; onPreview: (page: ReportRow['page']) => void; queryKey: unknown[] }) {
   const qc = useQueryClient()
   const toast = useToast()
   const [over, setOver] = useState<string | null>(null)
@@ -326,13 +316,13 @@ function PropertiesBoard({ rows, group, first, hidden, hideEmpty, fields, colors
   const list = isList(rows, group)
   const isIn = (r: ReportRow, name: string) => valuesOf(r, group, list).some((v) => same(v, name))
   const lists = new Set(fields.filter((f) => isList(rows, f)))
-  const columns = boardColumns(rows, group, first)
+  const columns = boardColumns(rows, group, first, unused)
   const names = columns.map((c) => c.name)
   const [draggedCol, setDraggedCol] = useState<string | null>(null)
   const moveCol = (to: string) => {
     if (draggedCol !== null && draggedCol !== to) onColumns?.(placed(columns, names.indexOf(draggedCol), names.indexOf(to)))
   }
-  const shown = groupRows(rows, group, first, hidden, hideEmpty)
+  const shown = groupRows(rows, group, first, hidden, hideEmpty, unused)
   // people, linked pages and values from a table in the page can't be set by moving a card,
   // nor those of a page the reader can't edit
   const movable = (r: ReportRow) => {
@@ -472,6 +462,8 @@ function PropertiesTable({ rows, columns, title, group, groups, colors, memory, 
   // a value from a table in the page itself is changed there
   const editable = (r: ReportRow, c: string) => !!r.canEdit && (!!find(r.values, c) || find(r.properties, c) === undefined)
   const edit = (row: ReportRow, col: string, cell: HTMLElement) => setEditing({ row, col, cell })
+  /** the property whose values are being edited for a whole space */
+  const [options, setOptions] = useState<{ space: string; property: string } | null>(null)
   const current = useRef(editing)
   current.current = editing
   const close = () => {
@@ -579,11 +571,13 @@ function PropertiesTable({ rows, columns, title, group, groups, colors, memory, 
         type={find(editing.row.values, editing.col)?.type ?? typeOf(rows, editing.col) ?? 'text'}
         initial={find(editing.row.values, editing.col)}
         suggestions={used(editing.col)}
-        colorOf={(label) => colors(editing.col, label) ?? boardColor(label)}
+        colorOf={(label) => colors(editing.col, label) ?? chosenIn([editing.row, ...rows.filter((r) => r.page.spaceKey === editing.row.page.spaceKey)], editing.col, label) ?? autoColor(label)}
+        onOptions={() => setOptions({ space: editing.row.page.spaceKey, property: editing.col })}
         onSave={(value) => save(editing.row, editing.col, value)}
         onClose={close}
       />
     )}
+    {options && <PropertyOptions {...options} onClose={() => setOptions(null)} />}
     </>
   )
 }
@@ -671,10 +665,21 @@ function PropertiesReport({ id, params, page, onParams }: { id?: string; params:
   // the groups of a table already show the property they are made of
   const columns = (headings.length ? headings : (q.data?.columns ?? []).slice(0, 8)).filter((c) => !same(c, group))
   const rows = sortRows(q.data?.rows ?? [], (view.sortBy ?? '').trim(), view.reverseSort === 'true')
-  const groups = group ? groupRows(rows, group, csv(view.groupValues), csv(view.groupHidden), view.hideEmpty === 'true') : []
+  const first = csv(view.groupValues)
+  // columns without a page: their colours don't come with the rows
+  const empty = q.data ? boardColumns([], group, first).map((c) => c.name).filter((name) => name && chosenIn(rows, group, name) === undefined && !rows.some((r) => valuesOf(r, group, true).some((v) => same(v, name)))) : []
+  const space = rows[0]?.page.spaceKey ?? spec.spaces[0] ?? page?.spaceKey
+  const unused = useQuery({
+    queryKey: ['property-options', space, group.toLowerCase(), 'unused', empty],
+    queryFn: async () => Object.fromEntries((await api.get<{ value: string; color: string | null }[]>(`/spaces/${space}/properties/options?${qs({ property: group, also: empty.join(',') })}`)).flatMap((o) => (o.color ? [[o.value, o.color]] : []))),
+    enabled: !!group && !!space && !space.startsWith('@') && empty.length > 0,
+    // the board stays as it is while a column gets its first page or loses its last
+    placeholderData: (last: Unused | undefined, query) => (query?.queryKey[2] === group.toLowerCase() ? last : undefined),
+  }).data
+  const groups = group ? groupRows(rows, group, first, csv(view.groupHidden), view.hideEmpty === 'true', unused) : []
   const detail = [spec.labels.length ? `label: ${spec.labels.join(', ')}` : '', spec.spaces.length ? `in ${spec.spaces.join(', ')}` : '', where ? `where ${where}` : ''].filter(Boolean).join(' · ')
   const boards = views.filter((v) => v.group).map((v) => ({ group: v.group, columns: boardColumns([], v.group, csv(v.groupValues)) }))
-  const colors: LabelColors = (property, value) => boards.filter((b) => same(b.group, property)).flatMap((b) => b.columns).find((c) => same(c.name, value))?.color
+  const colors: LabelColors = (property, value) => boards.filter((b) => same(b.group, property)).flatMap((b) => b.columns).find((c) => c.own && same(c.name, value))?.own
   const saveViews = (next: Params[]) => onParams?.(withViews(params, next))
   const freeName = (name: string, others: Params[]) => {
     let free = name
@@ -746,6 +751,7 @@ function PropertiesReport({ id, params, page, onParams }: { id?: string; params:
               source={plainSource(params)}
               known={q.data?.columns ?? []}
               rows={rows}
+              unused={unused}
               onChange={change}
               onSource={(p) => onParams({ ...plainSource(params), ...p })}
               onRemove={views.length > 1 ? () => { saveViews(views.filter((_, i) => i !== at)); setMenu('') } : undefined}
@@ -763,7 +769,8 @@ function PropertiesReport({ id, params, page, onParams }: { id?: string; params:
         <PropertiesBoard
           rows={rows}
           group={group}
-          first={csv(view.groupValues)}
+          first={first}
+          unused={unused}
           hidden={csv(view.groupHidden)}
           hideEmpty={view.hideEmpty === 'true'}
           fields={headings}
@@ -817,14 +824,20 @@ function useReorder<T>(list: T[], onChange: (next: T[], to: number) => void) {
   })
 }
 
-type BoardColumn = { name: string; color: string }
-const columnParam = (columns: BoardColumn[]) => columns.map((c) => `${c.name || NO_VALUE}:${c.color}`).join(', ')
+/** A value and its colour; `own`: the one that the view gives it. */
+type BoardColumn = { name: string; color: string; own?: string }
+const COLUMN = new RegExp(`^(.*):(${LABEL_COLORS.join('|')})(!?)$`, 'i')
+/** `Done:green`, with a `!` when the colour it usually has was picked for the view. */
+const columnParam = (columns: BoardColumn[]) => columns.map((c) => {
+  const usual = c.name ? autoColor(c.name) : 'gray'
+  return `${c.name || NO_VALUE}:${c.own ?? usual}${c.name && c.own === usual ? '!' : ''}`
+}).join(', ')
 
 const CONDITION = /^(.+?)\s*(!=|<=|>=|=|~|<|>)\s*(.*)$/
 const OPERATORS: Record<string, string> = { '=': tr('is'), '!=': tr('is not'), '~': tr('contains'), '<': '<', '>': '>', '<=': '≤', '>=': '≥' }
 
 /** The settings of a view, as a menu: every change shows at once. */
-function ViewSettings({ view, source, known, rows, onChange, onSource, onRemove }: { view: Params; source: Params; known: string[]; rows: ReportRow[]; onChange: (patch: Params) => void; onSource: (patch: Params) => void; onRemove?: () => void }) {
+function ViewSettings({ view, source, known, rows, unused, onChange, onSource, onRemove }: { view: Params; source: Params; known: string[]; rows: ReportRow[]; unused?: Unused; onChange: (patch: Params) => void; onSource: (patch: Params) => void; onRemove?: () => void }) {
   const [panel, setPanel] = useState<'' | 'fields' | 'group' | 'filter' | 'sort' | 'source' | 'open'>('')
   const [extra, setExtra] = useState('')
   const [cond, setCond] = useState({ key: '', op: '=', value: '' })
@@ -839,12 +852,12 @@ function ViewSettings({ view, source, known, rows, onChange, onSource, onRemove 
     const on = next.filter((f) => f.on)
     if (on.length || board) onChange({ headings: on.map((f) => f.name).join(', ') })
   }
-  const columns = group ? boardColumns(rows, group, csv(view.groupValues)) : []
+  const columns = group ? boardColumns(rows, group, csv(view.groupValues), unused) : []
   const hidden = csv(view.groupHidden)
   const isHidden = (c: BoardColumn) => hidden.some((h) => same(h, c.name || NO_VALUE))
   const addColumn = () => {
     const name = extra.replace(/,/g, ' ').trim()
-    if (name && !columns.some((c) => same(c.name, name))) onChange({ groupValues: columnParam(withColumn(columns, { name, color: boardColor(name) })) })
+    if (name && !columns.some((c) => same(c.name, name))) onChange({ groupValues: columnParam(withColumn(columns, { name, color: autoColor(name) })) })
     setExtra('')
   }
   const filters = (view.where ?? '').split(';').map((x) => x.trim()).filter(Boolean)
@@ -907,8 +920,8 @@ function ViewSettings({ view, source, known, rows, onChange, onSource, onRemove 
               drag={column(i)}
             >
               <span className="board-swatch" data-color={c.color}>
-                <select aria-label={tr('Colour of “{name}”', { name: c.name || tr('No value') })} value={c.color} onChange={(e) => onChange({ groupValues: columnParam(columns.map((x) => (x === c ? { ...x, color: e.target.value } : x))) })}>
-                  {BOARD_COLORS.map((b) => <option key={b} value={b}>{COLOR_NAMES[b]}</option>)}
+                <select aria-label={tr('Colour of “{name}”', { name: c.name || tr('No value') })} value={c.color} onChange={(e) => onChange({ groupValues: columnParam(columns.map((x) => (x === c ? { ...x, own: e.target.value } : x))) })}>
+                  {LABEL_COLORS.map((b) => <option key={b} value={b}>{COLOR_NAMES[b]}</option>)}
                 </select>
               </span>
               {c.name || tr('No value')}

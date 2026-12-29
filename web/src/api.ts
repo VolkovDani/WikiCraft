@@ -290,6 +290,8 @@ export interface PageProperty {
   people?: (string | null)[]
   /** the files of a file property: attachments of the page */
   files?: PropertyFile[]
+  /** the colours chosen in the space for the value of a select or the labels of a multi-select */
+  colors?: Record<string, string>
 }
 
 export interface PropertyFile {

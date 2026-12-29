@@ -6,7 +6,9 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlignLeft, Calendar, CircleDot, FileText, Hash, Image as ImageIcon, Link2, Paperclip, Pencil, Plus, Tags, Trash2, Upload, User, X } from 'lucide-react'
 import { api, formatDateOnly, type Attachment, type Page, type PageProperty, type PropertyData, type PropertyFile, type PropertyType, type SearchHit } from '../api'
 import { Avatar, useToast } from '../ui'
+import { autoColor, chosenColor } from '../labelColors'
 import { Popover } from './Popover'
+import { PropertyOptions } from './PropertyOptions'
 
 export const PROPERTY_TYPES: { type: PropertyType; label: string; icon: ComponentType<{ size?: number; className?: string }> }[] = [
   { type: 'text', label: tr('Text'), icon: AlignLeft },
@@ -27,18 +29,17 @@ interface KeyUse {
   type: PropertyType
   pages: number
   values: string[]
+  /** the colours chosen for these values */
+  colors?: Record<string, string>
 }
 
-/** Same value, same colour (from the theme's callout tones). */
-function tone(v: string) {
-  let h = 0
-  for (const c of v.toLowerCase()) h = (h * 31 + c.charCodeAt(0)) >>> 0
-  return ['info', 'note', 'success', 'warning', 'error', 'neutral'][h % 6]
-}
+/** The colour of a label where it is shown. */
+type ColorOf = (label: string) => string
 
-/** The look of a label that is in an input or can be picked for it. */
-const look = (label: string, colorOf?: (label: string) => string, button = ' prop-chip-btn') =>
-  colorOf ? { className: `board-tag${button}`, 'data-color': colorOf(label) } : { className: `prop-chip${button}`, 'data-tone': tone(label) }
+const colorsOf = (colors?: Record<string, string>): ColorOf => (label) => chosenColor(colors, label) ?? autoColor(label)
+
+/** The values that a property can have elsewhere in the space, or in a report. */
+const hasOptions = (type: PropertyType) => type === 'select' || type === 'multiselect'
 
 /** The labels in a value; a comma separates them in text. No label twice. */
 function labelsOf(v: PropertyData) {
@@ -76,14 +77,15 @@ function shortUrl(u: string) {
 }
 
 /** A property's value, read-only. */
-export function PropertyValue({ prop }: { prop: Pick<PageProperty, 'type' | 'value' | 'label' | 'people' | 'files'> }) {
+export function PropertyValue({ prop }: { prop: Pick<PageProperty, 'type' | 'value' | 'label' | 'people' | 'files' | 'colors'> }) {
   const v = prop.value
+  const colorOf = colorsOf(prop.colors)
   if (v === null || v === undefined || v === '') return <span className="faint">{tr('Empty')}</span>
   switch (prop.type) {
     case 'select':
-      return <span className="prop-chip" data-tone={tone(String(v))}>{String(v)}</span>
+      return <span className="prop-chip" data-color={colorOf(String(v))}>{String(v)}</span>
     case 'multiselect':
-      return <span className="prop-chips">{labelsOf(v).map((l) => <span key={l} className="prop-chip" data-tone={tone(l)}>{l}</span>)}</span>
+      return <span className="prop-chips">{labelsOf(v).map((l) => <span key={l} className="prop-chip" data-color={colorOf(l)}>{l}</span>)}</span>
     case 'number':
       return <span>{typeof v === 'number' ? v.toLocaleString() : String(v)}</span>
     case 'date': {
@@ -170,6 +172,8 @@ export function PageProperties({ page, canEdit, adding, onAddingDone }: { page: 
   const [menu, setMenu] = useState<string | null>(null)
   /** the property whose value is being changed, and where it is shown */
   const [changing, setChanging] = useState<{ prop: PageProperty; cell: HTMLElement } | null>(null)
+  /** the property whose values are being edited for the whole space */
+  const [options, setOptions] = useState<string | null>(null)
   const current = useRef(changing)
   current.current = changing
   useEffect(() => {
@@ -222,6 +226,7 @@ export function PageProperties({ page, canEdit, adding, onAddingDone }: { page: 
     setChanging(null)
   }
 
+  const useOf = (key: string) => uses.data?.find((u) => same(u.key, key))
   return (
     <>
     <div className="page-props" role="table" aria-label={tr('Page properties')}>
@@ -242,6 +247,7 @@ export function PageProperties({ page, canEdit, adding, onAddingDone }: { page: 
               {canEdit ? (
                 <Popover open={menu === pr.key} onOpen={(open) => setMenu(open ? pr.key : null)} icon={<><PropIcon type={pr.type} /> <span>{pr.key}</span></>} title={tr('Change this property')} look="page-prop-key-btn" start>
                   <button className="menu-item" onClick={() => { setMenu(null); setEditing(pr.key) }}><Pencil size={15} aria-hidden="true" /> {tr('Edit name and type')}</button>
+                  {hasOptions(pr.type) && <button className="menu-item" onClick={(e) => { e.currentTarget.closest('.view-pop')?.querySelector('button')?.focus(); setMenu(null); setOptions(pr.key) }}><Tags size={15} aria-hidden="true" /> {tr('Edit options…')}</button>}
                   <div className="menu-sep" />
                   <button
                     className="menu-item"
@@ -297,38 +303,47 @@ export function PageProperties({ page, canEdit, adding, onAddingDone }: { page: 
         name={tr('Change {property}', { property: changing.prop.key })}
         type={changing.prop.type}
         initial={changing.prop}
-        suggestions={uses.data?.find((u) => u.key.toLowerCase() === changing.prop.key.toLowerCase())?.values ?? []}
+        suggestions={useOf(changing.prop.key)?.values ?? []}
+        colorOf={colorsOf({ ...useOf(changing.prop.key)?.colors, ...changing.prop.colors })}
+        onOptions={() => setOptions(changing.prop.key)}
         onSave={(value) => store(setProperty(page.id, changing.prop.key, changing.prop.type, value))}
         onClose={stopChanging}
       />
     )}
+    {options !== null && <PropertyOptions space={page.spaceKey} property={options} onClose={() => setOptions(null)} />}
     </>
   )
 }
 
 /** Changes a property where it is shown: in the panel of the page, or in the cell of a report. Enter, Tab and a click elsewhere save, Escape
  *  doesn't. It is outside the table, which would cut it off where it scrolls. */
-export function CellEditor({ cell, page, name, type, initial, suggestions, colorOf, onSave, onClose }: { cell: HTMLElement; page: string; name: string; type: PropertyType; initial?: PageProperty; suggestions: string[]; colorOf?: (label: string) => string; onSave: (value: PropertyData) => Promise<boolean>; onClose: () => void }) {
+export function CellEditor({ cell, page, name, type, initial, suggestions, colorOf, onOptions, onSave, onClose }: { cell: HTMLElement; page: string; name: string; type: PropertyType; initial?: PageProperty; suggestions: string[]; colorOf: ColorOf; onOptions?: () => void; onSave: (value: PropertyData) => Promise<boolean>; onClose: () => void }) {
   const box = useRef<HTMLDivElement>(null)
   const [value, setValue] = useState<PropertyData>(initial?.value ?? null)
   const [label, setLabel] = useState(initial?.label ?? null)
   const [place, setPlace] = useState(() => cell.getBoundingClientRect())
   const busy = useRef(false)
   const refused = useRef<PropertyData | undefined>(undefined)
+  /** Is it done: saved, or nothing to save? */
   const save = async (v: PropertyData, leaving = false) => {
-    if (busy.current || uploading.current) return
+    if (busy.current || uploading.current) return false
     const input = box.current?.querySelector('input')
     // half a number or date, or a name nobody was picked for: no value to save
     if (input?.validity.badInput || (v === null && (type === 'user' || type === 'page') && input?.value.trim())) {
       if (leaving) onClose()
-      return
+      return leaving
     }
     const next = v === '' || (Array.isArray(v) && !v.length) ? null : v
-    if (String(next ?? '') === String(initial?.value ?? '') || (leaving && refused.current === next)) return onClose()
+    if (String(next ?? '') === String(initial?.value ?? '') || (leaving && refused.current === next)) {
+      onClose()
+      return true
+    }
     busy.current = true
-    if (await onSave(next)) onClose()
+    const ok = await onSave(next)
+    if (ok) onClose()
     else refused.current = next
     busy.current = false
+    return ok
   }
   const now = useRef({ leave: () => {}, close: onClose })
   // not while files are uploaded: they would be missing
@@ -409,6 +424,9 @@ export function CellEditor({ cell, page, name, type, initial, suggestions, color
         onPick={(v) => void save(v)}
         colorOf={colorOf}
       />
+      {onOptions && hasOptions(type) && (
+        <button type="button" className="menu-item edit-options" onClick={async () => { if (await save(value)) onOptions() }}><Pencil size={13} aria-hidden="true" /> {tr('Edit options…')}</button>
+      )}
     </div>,
     document.body,
   )
@@ -501,7 +519,7 @@ function PropertyEditor({
         </select>
       </div>
       <div style={{ marginTop: 6 }}>
-        <ValueInput type={type} value={value} label={label} people={initial?.people} files={initial?.files} page={page} onUploading={(on) => { setUploading(on); setTypeTouched(true) }} suggestions={use?.values ?? []} onChange={(v, l) => { setValue(v); setLabel(l ?? null); if (type === 'file') setTypeTouched(true) }} />
+        <ValueInput type={type} value={value} label={label} people={initial?.people} files={initial?.files} page={page} onUploading={(on) => { setUploading(on); setTypeTouched(true) }} suggestions={use?.values ?? []} colorOf={colorsOf({ ...use?.colors, ...initial?.colors })} onChange={(v, l) => { setValue(v); setLabel(l ?? null); if (type === 'file') setTypeTouched(true) }} />
       </div>
       {duplicate && <div className="small" style={{ color: 'var(--danger)', marginTop: 4 }}>{tr('This page already has a property with that name.')}</div>}
       <div className="row" style={{ gap: 6, marginTop: 8 }}>
@@ -513,7 +531,7 @@ function PropertyEditor({
 }
 
 /** The input for a value. `onPick` is told about one that is complete with a click, and `colorOf`
- *  gives the labels to pick from the colours they have where the input is. */
+ *  gives the labels the colours they have where the input is. */
 export function ValueInput({
   type,
   value,
@@ -542,7 +560,7 @@ export function ValueInput({
   suggestions: string[]
   onChange: (v: PropertyData, label?: string | null) => void
   onPick?: (v: PropertyData) => void
-  colorOf?: (label: string) => string
+  colorOf: ColorOf
 }) {
   const listId = useMemo(() => `prop-values-${Math.random().toString(36).slice(2)}`, [])
   const str = value === null ? '' : String(value)
@@ -561,7 +579,7 @@ export function ValueInput({
           {suggestions.length > 0 && (
             <div className="row" style={{ gap: 4, flexWrap: 'wrap', marginTop: 6 }}>
               {suggestions.slice(0, 12).map((s) => (
-                <button key={s} type="button" {...look(s, colorOf)} aria-pressed={s === str} onClick={() => (onPick ?? onChange)(s)}>{s}</button>
+                <button key={s} type="button" className="prop-chip prop-chip-btn" data-color={colorOf(s)} aria-pressed={s === str} onClick={() => (onPick ?? onChange)(s)}>{s}</button>
               ))}
             </div>
           )}
@@ -581,7 +599,7 @@ export function ValueInput({
 }
 
 /** The labels of a multi-select: Enter or a comma adds the typed one, a click one used before. */
-function LabelsInput({ value, suggestions, onChange, colorOf }: { value: PropertyData; suggestions: string[]; onChange: (labels: string[]) => void; colorOf?: (label: string) => string }) {
+function LabelsInput({ value, suggestions, onChange, colorOf }: { value: PropertyData; suggestions: string[]; onChange: (labels: string[]) => void; colorOf: ColorOf }) {
   const [labels, setLabels] = useState(() => labelsOf(value))
   const [text, setText] = useState('')
   const input = useRef<HTMLInputElement>(null)
@@ -599,7 +617,7 @@ function LabelsInput({ value, suggestions, onChange, colorOf }: { value: Propert
       {/* one box: the labels, then the place to type the next one */}
       <div className="prop-labels" onClick={(e) => e.target === e.currentTarget && input.current?.focus()}>
         {labels.map((l) => (
-          <span key={l} {...look(l, colorOf, '')}>
+          <span key={l} className="prop-chip" data-color={colorOf(l)}>
             {l}
             <button type="button" className="prop-chip-x" aria-label={tr('Remove {name}', { name: l })} onClick={() => { change(labels.filter((x) => x !== l), text); input.current?.focus() }}><X size={12} /></button>
           </span>
@@ -625,7 +643,7 @@ function LabelsInput({ value, suggestions, onChange, colorOf }: { value: Propert
       {offered.length > 0 && (
         <div className="prop-chips" style={{ marginTop: 6 }}>
           {offered.map((s) => (
-            <button key={s} type="button" {...look(s, colorOf)} onClick={() => { add(s); input.current?.focus() }}>{s}</button>
+            <button key={s} type="button" className="prop-chip prop-chip-btn" data-color={colorOf(s)} onClick={() => { add(s); input.current?.focus() }}>{s}</button>
           ))}
         </div>
       )}
