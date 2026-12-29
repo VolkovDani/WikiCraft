@@ -6,12 +6,12 @@ import { t as tr } from '../i18n'
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate } from 'react-router-dom'
-import { createPortal } from 'react-dom'
 import { ArrowLeft, ArrowUpDown, CalendarRange, Check, CheckSquare, ChevronRight, CircleDot, Clock, Columns3, Download, ExternalLink, Eye, EyeOff, FilePlus2, FileText, GripVertical, List, ListFilter, ListTree, Milestone, MoreHorizontal, PanelRight, Paperclip, Pencil, Plus, Puzzle, Search, SlidersHorizontal, Table2, Tag, Trash2, X } from 'lucide-react'
 import TemplatePicker from '../components/TemplatePicker'
 import { useToast } from '../ui'
 import { api, formatBytes, formatDate, formatDateOnly, type Attachment, type Page, type PageProperty, type PropertyData, type PropertyType } from '../api'
-import { changeProperties, PropertyValue, ValueInput } from '../components/PageProperties'
+import { CellEditor, PropertyValue, setProperty } from '../components/PageProperties'
+import { Popover } from '../components/Popover'
 import { LineIcon, parseSymbol } from '../icons'
 import { TableScrollbar } from './TableScrollbar'
 
@@ -222,10 +222,6 @@ function withColumn(columns: BoardColumn[], column: BoardColumn) {
 
 /** The type the pages of a report give a property. */
 const typeOf = (rows: ReportRow[], col: string) => rows.map((r) => find(r.values, col)?.type).find(Boolean)
-
-/** Sets one property of a page; its others stay as they are. */
-const setProperty = (id: string, key: string, type: PropertyType, value: PropertyData) => changeProperties(id, (now) =>
-  now.some((p) => same(p.key, key)) ? now.map((p) => (same(p.key, key) ? { ...p, value } : p)) : [...now, { key, type, value }])
 
 /** Adds a page below `under`. A report lists only pages with properties, so it gets some, if empty. */
 async function addPage(under: Page, title: string, properties: { key: string; type: PropertyType; value: PropertyData }[]) {
@@ -444,107 +440,6 @@ function PageLink({ page, direct, onOpen, children, ...rest }: { page: ReportRow
   const link = <Link {...rest} to={`/pages/${page.id}`} onClick={direct ? open : undefined}>{children}</Link>
   if (direct) return link
   return <>{link}<button className="preview-btn" title={tr('Open beside this page')} aria-label={tr('Open “{title}” beside this page', { title: page.title })} onClick={() => onOpen(page)}><PanelRight size={14} aria-hidden="true" /></button></>
-}
-
-/** Changes a property in the cell of a report. Enter, Tab and a click elsewhere save, Escape
- *  doesn't. It is outside the table, which would cut it off where it scrolls. */
-function CellEditor({ cell, page, name, type, initial, suggestions, colorOf, onSave, onClose }: { cell: HTMLElement; page: string; name: string; type: PropertyType; initial?: PageProperty; suggestions: string[]; colorOf: (label: string) => string; onSave: (value: PropertyData) => Promise<boolean>; onClose: () => void }) {
-  const box = useRef<HTMLDivElement>(null)
-  const [value, setValue] = useState<PropertyData>(initial?.value ?? null)
-  const [label, setLabel] = useState(initial?.label ?? null)
-  const [place, setPlace] = useState(() => cell.getBoundingClientRect())
-  const busy = useRef(false)
-  const refused = useRef<PropertyData | undefined>(undefined)
-  const save = async (v: PropertyData, leaving = false) => {
-    if (busy.current || uploading.current) return
-    const input = box.current?.querySelector('input')
-    // half a number or date, or a name nobody was picked for: no value to save
-    if (input?.validity.badInput || (v === null && (type === 'user' || type === 'page') && input?.value.trim())) {
-      if (leaving) onClose()
-      return
-    }
-    const next = v === '' || (Array.isArray(v) && !v.length) ? null : v
-    if (String(next ?? '') === String(initial?.value ?? '') || (leaving && refused.current === next)) return onClose()
-    busy.current = true
-    if (await onSave(next)) onClose()
-    else refused.current = next
-    busy.current = false
-  }
-  const now = useRef({ leave: () => {}, close: onClose })
-  // not while files are uploaded: they would be missing
-  const uploading = useRef(false)
-  const cancelled = useRef(false)
-  now.current = { leave: () => { if (!uploading.current) void save(value, true) }, close: onClose }
-  const focus = () => (box.current?.querySelector<HTMLElement>('input:not([hidden]), textarea') ?? box.current?.querySelector('button'))?.focus({ preventScroll: true })
-  useEffect(() => {
-    const away = (e: PointerEvent) => { if (!box.current?.contains(e.target as Node)) now.current.leave() }
-    // on the document: the focus is lost when the button that had it goes away
-    const key = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return
-      e.stopPropagation()
-      cancelled.current = true
-      now.current.close()
-    }
-    const move = () => { if (cell.isConnected) setPlace(cell.getBoundingClientRect()) }
-    document.addEventListener('pointerdown', away, true)
-    document.addEventListener('keydown', key, true)
-    window.addEventListener('scroll', move, true)
-    window.addEventListener('resize', move)
-    return () => {
-      document.removeEventListener('pointerdown', away, true)
-      document.removeEventListener('keydown', key, true)
-      window.removeEventListener('scroll', move, true)
-      window.removeEventListener('resize', move)
-    }
-  }, [cell])
-  // at first, and when a person or page was taken out; not when the reader is elsewhere by now
-  const opened = useRef(false)
-  useEffect(() => {
-    if (!opened.current || !document.activeElement || document.activeElement === document.body) focus()
-    opened.current = true
-  }, [value])
-  const width = Math.min(Math.max(place.width, 240), window.innerWidth - 16)
-  const left = document.documentElement.dir === 'rtl' ? place.right - width : place.left
-  const above = place.top > window.innerHeight * 0.6
-  const top = Math.max(8, place.top)
-  return createPortal(
-    <div
-      ref={box}
-      className="cell-editor card"
-      role="dialog"
-      aria-label={name}
-      style={{
-        width,
-        left: Math.max(8, Math.min(left, window.innerWidth - width - 8)),
-        ...(above ? { bottom: Math.max(8, window.innerHeight - place.bottom), maxHeight: '60vh' } : { top, maxHeight: window.innerHeight - top - 8 }),
-      }}
-      onKeyDown={(e) => {
-        e.stopPropagation()
-        const stops = [...e.currentTarget.querySelectorAll<HTMLElement>('input:not([hidden]), textarea, button, a')]
-        if (e.key === 'Tab' ? e.target === stops.at(e.shiftKey ? 0 : -1) : e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && !(e.target as Element).closest('button, a')) {
-          e.preventDefault()
-          void save(value, e.key === 'Tab')
-        }
-      }}
-    >
-      <ValueInput
-        type={type}
-        value={value}
-        label={label}
-        people={initial?.people}
-        files={initial?.files}
-        page={page}
-        onUploading={(on) => { uploading.current = on }}
-        // another cell was opened in the meantime
-        onUploaded={(v) => { if (!cancelled.current) void onSave(v) }}
-        suggestions={suggestions}
-        onChange={(v, l) => { setValue(v); setLabel(l ?? null) }}
-        onPick={(v) => void save(v)}
-        colorOf={colorOf}
-      />
-    </div>,
-    document.body,
-  )
 }
 
 /** A click in the cell is not for the editor around the report, which would select the report. (It
@@ -920,36 +815,6 @@ function useReorder<T>(list: T[], onChange: (next: T[], to: number) => void) {
     onDrop: (e: React.DragEvent) => { if (from !== null) { e.preventDefault(); e.stopPropagation(); if (from !== i) onChange(placed(list, from, i), i) } end() },
     onDragEnd: end,
   })
-}
-
-/** A button with a panel below it; a click elsewhere or Escape closes it. */
-function Popover({ open, onOpen, icon, title, start, children }: { open: boolean; onOpen: (open: boolean) => void; icon: React.ReactNode; title: string; start?: boolean; children: React.ReactNode }) {
-  const box = useRef<HTMLDivElement>(null)
-  const close = useRef(onOpen)
-  close.current = onOpen
-  useEffect(() => {
-    if (!open) return
-    const away = (e: PointerEvent) => { if (!box.current?.contains(e.target as Node)) close.current(false) }
-    // on the document: the focus is lost when the button that had it goes away
-    const key = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return
-      e.stopPropagation()
-      close.current(false)
-      box.current?.querySelector('button')?.focus()
-    }
-    document.addEventListener('pointerdown', away, true)
-    document.addEventListener('keydown', key, true)
-    return () => {
-      document.removeEventListener('pointerdown', away, true)
-      document.removeEventListener('keydown', key, true)
-    }
-  }, [open])
-  return (
-    <div className="view-pop" ref={box}>
-      <button className="icon-btn" title={title} aria-expanded={open} onClick={() => onOpen(!open)}>{icon}</button>
-      {open && <div className="dropdown menu view-menu" data-start={start || undefined} role="group" aria-label={title}>{children}</div>}
-    </div>
-  )
 }
 
 type BoardColumn = { name: string; color: string }

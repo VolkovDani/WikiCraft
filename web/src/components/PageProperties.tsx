@@ -1,10 +1,12 @@
 import { t as tr } from '../i18n'
 import { useEffect, useMemo, useRef, useState, type ComponentType } from 'react'
+import { createPortal } from 'react-dom'
 import { Link } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlignLeft, Calendar, CircleDot, FileText, Hash, Image as ImageIcon, Link2, Paperclip, Plus, Tags, Trash2, Upload, User, X } from 'lucide-react'
+import { AlignLeft, Calendar, CircleDot, FileText, Hash, Image as ImageIcon, Link2, Paperclip, Pencil, Plus, Tags, Trash2, Upload, User, X } from 'lucide-react'
 import { api, formatDateOnly, type Attachment, type Page, type PageProperty, type PropertyData, type PropertyFile, type PropertyType, type SearchHit } from '../api'
 import { Avatar, useToast } from '../ui'
+import { Popover } from './Popover'
 
 export const PROPERTY_TYPES: { type: PropertyType; label: string; icon: ComponentType<{ size?: number; className?: string }> }[] = [
   { type: 'text', label: tr('Text'), icon: AlignLeft },
@@ -148,39 +150,56 @@ export function changeProperties(id: string, change: (now: Saved[]) => Saved[]) 
   return done
 }
 
+const same = (a: string, b?: string | null) => a.toLowerCase() === b?.toLowerCase()
+
+/** Sets one property of a page; its others stay as they are. */
+export const setProperty = (id: string, key: string, type: PropertyType, value: PropertyData) => changeProperties(id, (now) =>
+  now.some((p) => same(p.key, key)) ? now.map((p) => (same(p.key, key) ? { ...p, value } : p)) : [...now, { key, type, value }])
+
+/** In place of a property's name: one that is being added. */
+const NEW = ''
+
 /** Typed key/value fields above the page body; editors add, change and remove them. */
 export function PageProperties({ page, canEdit, adding, onAddingDone }: { page: Page; canEdit: boolean; adding: boolean; onAddingDone: () => void }) {
   const qc = useQueryClient()
   const toast = useToast()
   const props = page.properties ?? []
-  const [editing, setEditing] = useState<number | 'new' | null>(null)
+  /** the name of the property whose name and type are being edited */
+  const [wanted, setEditing] = useState<string | null>(null)
+  const editing = wanted === NEW || props.some((p) => p.key === wanted) ? wanted : null
+  const [menu, setMenu] = useState<string | null>(null)
+  /** the property whose value is being changed, and where it is shown */
+  const [changing, setChanging] = useState<{ prop: PageProperty; cell: HTMLElement } | null>(null)
+  const current = useRef(changing)
+  current.current = changing
   useEffect(() => {
     if (adding) {
-      setEditing('new')
+      setEditing(NEW)
       onAddingDone()
     }
   }, [adding, onAddingDone])
   const uses = useQuery({
     queryKey: ['space-properties', page.spaceKey],
     queryFn: () => api.get<KeyUse[]>(`/spaces/${page.spaceKey}/properties`),
-    enabled: canEdit && editing !== null,
+    enabled: canEdit && (editing !== null || !!changing),
     staleTime: 30_000,
   })
   if (!props.length && editing === null) return null
 
   /** Puts `next` in the place of the property `old`, or at the end; without it, `old` goes. */
-  const save = async (old: string | null, next?: Draft) => {
-    const is = (p: Saved, key?: string | null) => p.key.toLowerCase() === key?.toLowerCase()
+  const save = (old: string | null, next?: Draft) => {
     const added = next && { key: next.key, type: next.type, value: next.value }
+    return store(changeProperties(page.id, (now) => {
+      if (added && now.some((p) => same(p.key, old))) return now.map((p) => (same(p.key, old) ? added : p))
+      return [...now.filter((p) => !same(p.key, old) && !same(p.key, added?.key)), ...(added ? [added] : [])]
+    }))
+  }
+  const store = async (work: ReturnType<typeof changeProperties>) => {
     try {
-      const r = await changeProperties(page.id, (now) => {
-        if (added && now.some((p) => is(p, old))) return now.map((p) => (is(p, old) ? added : p))
-        return [...now.filter((p) => !is(p, old) && !is(p, added?.key)), ...(added ? [added] : [])]
-      })
+      const r = await work
       qc.setQueryData(['page', page.id], (old: Page | undefined) => (old ? { ...old, properties: r.properties } : old))
       qc.invalidateQueries({ queryKey: ['space-properties', page.spaceKey] })
       qc.invalidateQueries({ queryKey: ['report-props'] })
-      setEditing(null)
       return true
     } catch (e) {
       toast(e instanceof Error ? e.message : tr('Could not save the property'))
@@ -188,10 +207,26 @@ export function PageProperties({ page, canEdit, adding, onAddingDone }: { page: 
     }
   }
 
+  const saveAndClose = async (key: string, draft: Draft) => {
+    const ok = await save(key || null, draft)
+    // unless another one was opened in the meantime
+    if (ok) setEditing((now) => (now === key ? null : now))
+    return ok
+  }
+  const change = (prop: PageProperty, cell: HTMLElement) => setChanging({ prop, cell })
+  const stopChanging = () => {
+    // the next one can be open by the time this one is saved
+    if (current.current !== changing) return
+    // back to the value, unless the reader went elsewhere
+    if (!document.activeElement || document.activeElement === document.body || document.activeElement.closest('.cell-editor')) changing?.cell.querySelector<HTMLElement>('.cell-edit')?.focus()
+    setChanging(null)
+  }
+
   return (
+    <>
     <div className="page-props" role="table" aria-label={tr('Page properties')}>
       {props.map((pr, i) =>
-        editing === i ? (
+        editing === pr.key ? (
           <PropertyEditor
             key={pr.key}
             page={page.id}
@@ -199,48 +234,183 @@ export function PageProperties({ page, canEdit, adding, onAddingDone }: { page: 
             uses={uses.data ?? []}
             taken={props.filter((_, j) => j !== i).map((p) => p.key.toLowerCase())}
             onCancel={() => setEditing(null)}
-            onSave={(d) => save(pr.key, d)}
-            onRemove={() => save(pr.key)}
+            onSave={(d) => saveAndClose(pr.key, d)}
           />
         ) : (
           <div className="page-prop" role="row" key={pr.key}>
             <div className="page-prop-key" role="rowheader">
               {canEdit ? (
-                <button className="page-prop-key-btn" title={tr('Change this property')} onClick={() => setEditing(i)}>
-                  <PropIcon type={pr.type} /> <span>{pr.key}</span>
-                </button>
+                <Popover open={menu === pr.key} onOpen={(open) => setMenu(open ? pr.key : null)} icon={<><PropIcon type={pr.type} /> <span>{pr.key}</span></>} title={tr('Change this property')} look="page-prop-key-btn" start>
+                  <button className="menu-item" onClick={() => { setMenu(null); setEditing(pr.key) }}><Pencil size={15} aria-hidden="true" /> {tr('Edit name and type')}</button>
+                  <div className="menu-sep" />
+                  <button
+                    className="menu-item"
+                    onClick={(e) => {
+                      e.currentTarget.closest('.view-pop')?.querySelector('button')?.focus()
+                      setMenu(null)
+                      if (confirm(tr('Remove “{name}” and its value from this page?', { name: pr.key }))) void save(pr.key)
+                    }}
+                  ><Trash2 size={15} aria-hidden="true" /> {tr('Remove from this page…')}</button>
+                </Popover>
               ) : (
                 <span className="page-prop-key-btn">
                   <PropIcon type={pr.type} /> <span>{pr.key}</span>
                 </span>
               )}
             </div>
-            <div className="page-prop-value" role="cell">
-              {canEdit && (pr.value === null || pr.value === '') ? (
-                <button className="btn btn-ghost btn-sm faint" onClick={() => setEditing(i)}>{tr('Add a value')}</button>
-              ) : (
-                <PropertyValue prop={pr} />
-              )}
+            <div
+              className="page-prop-value"
+              role="cell"
+              data-editable={canEdit || undefined}
+              onClick={canEdit ? (e) => {
+                // not for a link in the value, or when text in it was selected
+                if (!(e.target as Element).closest('a, button') && window.getSelection()?.isCollapsed !== false) change(pr, e.currentTarget)
+              } : undefined}
+            >
+              {canEdit && (pr.value === null || pr.value === '') ? <span className="faint">{tr('Add a value')}</span> : <PropertyValue prop={pr} />}
+              {canEdit && <button className="cell-edit" title={tr('Change')} aria-label={tr('Change {property}', { property: pr.key })} onClick={(e) => change(pr, e.currentTarget.parentElement!)}><Pencil size={13} aria-hidden="true" /></button>}
             </div>
           </div>
         ),
       )}
-      {editing === 'new' && (
+      {editing === NEW && (
         <PropertyEditor
           page={page.id}
           uses={uses.data ?? []}
           taken={props.map((p) => p.key.toLowerCase())}
           onCancel={() => setEditing(null)}
-          onSave={(d) => save(null, d)}
+          onSave={(d) => saveAndClose(NEW, d)}
         />
       )}
       {canEdit && editing === null && (
         <div>
-          <button className="btn btn-ghost btn-sm" onClick={() => setEditing('new')}>
+          <button className="btn btn-ghost btn-sm" onClick={() => setEditing(NEW)}>
             <Plus size={13} />{' '}{tr('Add property')}</button>
         </div>
       )}
     </div>
+    {canEdit && changing && (
+      <CellEditor
+        key={changing.prop.key}
+        cell={changing.cell}
+        page={page.id}
+        name={tr('Change {property}', { property: changing.prop.key })}
+        type={changing.prop.type}
+        initial={changing.prop}
+        suggestions={uses.data?.find((u) => u.key.toLowerCase() === changing.prop.key.toLowerCase())?.values ?? []}
+        onSave={(value) => store(setProperty(page.id, changing.prop.key, changing.prop.type, value))}
+        onClose={stopChanging}
+      />
+    )}
+    </>
+  )
+}
+
+/** Changes a property where it is shown: in the panel of the page, or in the cell of a report. Enter, Tab and a click elsewhere save, Escape
+ *  doesn't. It is outside the table, which would cut it off where it scrolls. */
+export function CellEditor({ cell, page, name, type, initial, suggestions, colorOf, onSave, onClose }: { cell: HTMLElement; page: string; name: string; type: PropertyType; initial?: PageProperty; suggestions: string[]; colorOf?: (label: string) => string; onSave: (value: PropertyData) => Promise<boolean>; onClose: () => void }) {
+  const box = useRef<HTMLDivElement>(null)
+  const [value, setValue] = useState<PropertyData>(initial?.value ?? null)
+  const [label, setLabel] = useState(initial?.label ?? null)
+  const [place, setPlace] = useState(() => cell.getBoundingClientRect())
+  const busy = useRef(false)
+  const refused = useRef<PropertyData | undefined>(undefined)
+  const save = async (v: PropertyData, leaving = false) => {
+    if (busy.current || uploading.current) return
+    const input = box.current?.querySelector('input')
+    // half a number or date, or a name nobody was picked for: no value to save
+    if (input?.validity.badInput || (v === null && (type === 'user' || type === 'page') && input?.value.trim())) {
+      if (leaving) onClose()
+      return
+    }
+    const next = v === '' || (Array.isArray(v) && !v.length) ? null : v
+    if (String(next ?? '') === String(initial?.value ?? '') || (leaving && refused.current === next)) return onClose()
+    busy.current = true
+    if (await onSave(next)) onClose()
+    else refused.current = next
+    busy.current = false
+  }
+  const now = useRef({ leave: () => {}, close: onClose })
+  // not while files are uploaded: they would be missing
+  const uploading = useRef(false)
+  const cancelled = useRef(false)
+  now.current = { leave: () => { if (!uploading.current) void save(value, true) }, close: onClose }
+  const focus = () => (box.current?.querySelector<HTMLElement>('input:not([hidden]), textarea') ?? box.current?.querySelector('button'))?.focus({ preventScroll: true })
+  useEffect(() => {
+    const away = (e: PointerEvent) => { if (!box.current?.contains(e.target as Node)) now.current.leave() }
+    // on the document: the focus is lost when the button that had it goes away
+    const key = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      e.stopPropagation()
+      cancelled.current = true
+      now.current.close()
+    }
+    const move = () => { if (cell.isConnected) setPlace(cell.getBoundingClientRect()) }
+    document.addEventListener('pointerdown', away, true)
+    document.addEventListener('keydown', key, true)
+    window.addEventListener('scroll', move, true)
+    window.addEventListener('resize', move)
+    return () => {
+      document.removeEventListener('pointerdown', away, true)
+      document.removeEventListener('keydown', key, true)
+      window.removeEventListener('scroll', move, true)
+      window.removeEventListener('resize', move)
+    }
+  }, [cell])
+  // at first, and when a person or page was taken out; not when the reader is elsewhere by now
+  const opened = useRef(false)
+  useEffect(() => {
+    if (!opened.current || !document.activeElement || document.activeElement === document.body) focus()
+    if (!opened.current) {
+      try {
+        box.current?.querySelector<HTMLInputElement>('input[type=date]')?.showPicker()
+      } catch {
+        // not in this browser, or not without a click: the date can be typed
+      }
+    }
+    opened.current = true
+  }, [value])
+  const width = Math.min(Math.max(place.width, 240), window.innerWidth - 16)
+  const left = document.documentElement.dir === 'rtl' ? place.right - width : place.left
+  const above = place.top > window.innerHeight * 0.6
+  const top = Math.max(8, place.top)
+  return createPortal(
+    <div
+      ref={box}
+      className="cell-editor card"
+      role="dialog"
+      aria-label={name}
+      style={{
+        width,
+        left: Math.max(8, Math.min(left, window.innerWidth - width - 8)),
+        ...(above ? { bottom: Math.max(8, window.innerHeight - place.bottom), maxHeight: '60vh' } : { top, maxHeight: window.innerHeight - top - 8 }),
+      }}
+      onKeyDown={(e) => {
+        e.stopPropagation()
+        const stops = [...e.currentTarget.querySelectorAll<HTMLElement>('input:not([hidden]), textarea, button, a')]
+        if (e.key === 'Tab' ? e.target === stops.at(e.shiftKey ? 0 : -1) : e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && !(e.target as Element).closest('button, a')) {
+          e.preventDefault()
+          void save(value, e.key === 'Tab')
+        }
+      }}
+    >
+      <ValueInput
+        type={type}
+        value={value}
+        label={label}
+        people={initial?.people}
+        files={initial?.files}
+        page={page}
+        onUploading={(on) => { uploading.current = on }}
+        // another cell was opened in the meantime
+        onUploaded={(v) => { if (!cancelled.current) void onSave(v) }}
+        suggestions={suggestions}
+        onChange={(v, l) => { setValue(v); setLabel(l ?? null) }}
+        onPick={(v) => void save(v)}
+        colorOf={colorOf}
+      />
+    </div>,
+    document.body,
   )
 }
 
@@ -256,7 +426,6 @@ function PropertyEditor({
   taken,
   onSave,
   onCancel,
-  onRemove,
 }: {
   page: string
   initial?: PageProperty
@@ -264,7 +433,6 @@ function PropertyEditor({
   taken: string[]
   onSave: (d: Draft) => Promise<boolean>
   onCancel: () => void
-  onRemove?: () => void
 }) {
   const [key, setKey] = useState(initial?.key ?? '')
   const [type, setType] = useState<PropertyType>(initial?.type ?? 'text')
@@ -339,11 +507,6 @@ function PropertyEditor({
       <div className="row" style={{ gap: 6, marginTop: 8 }}>
         <button className="btn btn-primary btn-sm" disabled={!key.trim() || duplicate || busy || uploading} onClick={submit}>{tr('Save')}</button>
         <button className="btn btn-sm" onClick={onCancel}>{tr('Cancel')}</button>
-        <span className="spacer" />
-        {onRemove && (
-          <button className="btn btn-ghost btn-sm" onClick={onRemove}>
-            <Trash2 size={13} />{' '}{tr('Remove')}</button>
-        )}
       </div>
     </div>
   )

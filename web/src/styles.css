@@ -513,7 +513,7 @@ button.menu-item { width: 100%; border: 0; background: none; font: inherit; colo
 
 /* print / PDF: only the page itself */
 @media print {
-  .topbar, .sidebar, .sidebar-resize, .page-header, .side-panel, .labels, .bubble, .table-scrollbar, .page-preview, .page-preview-back, .preview-btn { display: none !important; }
+  .topbar, .sidebar, .sidebar-resize, .page-header, .side-panel, .labels, .bubble, .table-scrollbar, .page-preview, .page-preview-back, .preview-btn, .cell-edit { display: none !important; }
   .shell { display: block; height: auto; }
   .main { overflow: visible; }
   .with-panel { display: block; }
@@ -1015,6 +1015,11 @@ tr:hover .star-toggle, .star-toggle:focus-visible, .star-toggle.on { opacity: 1;
 .page-prop { display: contents; }
 .page-prop-key, .page-prop-value { min-height: 30px; display: flex; align-items: center; min-width: 0; }
 .page-prop-value { overflow-wrap: anywhere; }
+.page-prop-value[data-editable] { gap: 6px; cursor: pointer; border-radius: 6px; margin-inline-start: -6px; padding-inline-start: 6px; }
+.page-prop-value[data-editable]:hover { background: var(--bg-hover); }
+.page-prop-key .view-pop { width: 100%; }
+.page-prop-key .view-menu[data-start] { width: 250px; }
+.page-prop-value .cell-edit { position: static; flex: none; }
 .page-prop-key-btn { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; color: var(--text-soft); background: none; border: 0; padding: 3px 6px; margin-inline-start: -6px; border-radius: 6px; font: inherit; text-align: start; }
 .page-prop-key-btn > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 button.page-prop-key-btn { cursor: pointer; }
@@ -1065,10 +1070,10 @@ button.page-prop-key-btn:hover, button.page-prop-key-btn:focus-visible { backgro
 .macro-table .cell-editable { position: relative; cursor: pointer; }
 .macro-table .cell-editable:hover { background: var(--bg-hover); }
 .cell-edit { position: absolute; top: 5px; inset-inline-end: 4px; display: inline-flex; padding: 4px; border: 0; border-radius: 5px; background: var(--bg-hover); color: var(--text-soft); cursor: pointer; opacity: 0; }
-.cell-editable:hover .cell-edit, .cell-edit:focus-visible { opacity: 1; }
+.cell-editable:hover .cell-edit, .page-prop-value:hover .cell-edit, .cell-edit:focus-visible { opacity: 1; }
 @media (hover: none) { .cell-edit { opacity: 1; } }
 .cell-editor .prop-chip-btn { border: 0; }
-.cell-editor .prop-chip-btn[aria-pressed="true"] { box-shadow: 0 0 0 1.5px var(--lc); }
+.cell-editor .prop-chip-btn[aria-pressed="true"] { box-shadow: 0 0 0 1.5px var(--lc, currentColor); }
 .cell-editor { position: fixed; z-index: 60; padding: 6px; overflow: auto; box-shadow: var(--shadow); }
 .macro-table .cell-title { position: relative; }
 /* right after the name, where the page beside doesn't cover it; it takes no room there */

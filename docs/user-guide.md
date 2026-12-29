@@ -149,7 +149,8 @@ offer the values used before. A multi-select holds several values: Enter or a co
 you typed. A person property takes one person or several: search for a name and click it, or press
 Enter for the first one found. A files property holds one file or several: upload them there, drop them
 on it, or pick from the files already attached to the page. They are attachments of the page like any other.
-Click a property's name to change or remove it. Properties are searchable, copied with
+Click a value to change it right there: `Enter` or a click elsewhere saves, `Esc` leaves it as it was. Where
+the value is a link, use the pencil beside it. Click a property's name to rename it, change its type or remove it. Properties are searchable, copied with
 the page, and part of exports (a table in HTML, front matter in Markdown).
 
 `/properties` inserts a **properties report**: a table of the pages in this space and their
