@@ -724,7 +724,7 @@ function UsersAdmin() {
         <tbody>
           {users.data?.map((u) => (
             <tr key={u.id}>
-              <td className="row"><Avatar name={u.name} id={u.id} /> {u.name}</td>
+              <td><div className="row"><Avatar name={u.name} id={u.id} /> {u.name}</div></td>
               <td className="muted">{u.email ?? '—'}</td>
               <td>
                 {u.role === 'owner' ? <span className="badge badge-accent">{tr('owner')}</span> : (

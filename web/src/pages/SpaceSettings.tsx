@@ -458,7 +458,7 @@ function Permissions({ space }: { space: Space }) {
             return (
               <Fragment key={id}>
                 <tr>
-                  <td className="row">{g.subjectType === 'group' && <Users size={15} />} {name}</td>
+                  <td><div className="row">{g.subjectType === 'group' && <Users size={15} />} {name}</div></td>
                   <td style={{ width: 170 }}>
                     <select className="select" aria-label={tr('Role of {name}', { name })} value={g.role} onChange={(e) => setGrants(grants.map((x, j) => (j === i ? { ...x, role: e.target.value } : x)))}>
                       {ROLES.map((r) => <option key={r} value={r}>{spaceRoleName(r)}</option>)}
