@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useId, useRef } from 'react'
 import { createPortal } from 'react-dom'
 import { Link } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
@@ -9,6 +9,7 @@ import { IncludedContent, withoutComments } from '../editor/nodes'
 import { SymbolTile, parseSymbol } from '../icons'
 import { Spinner } from '../ui'
 import { PageProperties } from './PageProperties'
+import { PreviewResizeHandle } from './ResizeHandle'
 
 const nothing = () => {}
 
@@ -20,6 +21,7 @@ let closeOther: (() => void) | null = null
 export default function PagePreview({ pageId, title, center, onCenter, onClose }: { pageId: string; title: string; center: boolean; onCenter: (center: boolean) => void; onClose: () => void }) {
   const q = useQuery({ queryKey: ['page', pageId], queryFn: () => api.get<Page>(`/pages/${pageId}`), retry: false })
   const box = useRef<HTMLElement>(null)
+  const id = useId()
   const page = q.data
   const close = useRef(onClose)
   close.current = onClose
@@ -52,7 +54,8 @@ export default function PagePreview({ pageId, title, center, onCenter, onClose }
   return createPortal(
     <>
     {center && <div className="page-preview-back" onMouseDown={(e) => { e.preventDefault(); onClose() }} />}
-    <aside ref={box} className="page-preview" data-center={center || undefined} role={center ? 'dialog' : undefined} aria-modal={center || undefined} tabIndex={-1} aria-label={t('Preview of “{title}”', { title: page?.title ?? title })} onMouseDown={(e) => e.stopPropagation()}>
+    <aside ref={box} id={id} className="page-preview" data-center={center || undefined} role={center ? 'dialog' : undefined} aria-modal={center || undefined} tabIndex={-1} aria-label={t('Preview of “{title}”', { title: page?.title ?? title })} onMouseDown={(e) => e.stopPropagation()}>
+      {!center && <PreviewResizeHandle controls={id} />}
       <header>
         <Link className="btn btn-ghost btn-sm" to={`/pages/${pageId}`} onClick={(e) => e.stopPropagation() /* the editor would follow it in this tab */}><Maximize2 size={14} aria-hidden="true" /> {t('Open page')}</Link>
         <span className="spacer" />

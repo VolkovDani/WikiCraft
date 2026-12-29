@@ -6,12 +6,12 @@ import { t as tr } from '../i18n'
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate } from 'react-router-dom'
-import { createPortal } from 'react-dom'
 import { ArrowLeft, ArrowUpDown, CalendarRange, Check, CheckSquare, ChevronRight, CircleDot, Clock, Columns3, Download, ExternalLink, Eye, EyeOff, FilePlus2, FileText, GripVertical, List, ListFilter, ListTree, Milestone, MoreHorizontal, PanelRight, Paperclip, Pencil, Plus, Puzzle, Search, SlidersHorizontal, Table2, Tag, Trash2, X } from 'lucide-react'
 import TemplatePicker from '../components/TemplatePicker'
 import { useToast } from '../ui'
 import { api, formatBytes, formatDate, formatDateOnly, type Attachment, type Page, type PageProperty, type PropertyData, type PropertyType } from '../api'
-import { changeProperties, PropertyValue, ValueInput } from '../components/PageProperties'
+import { CellEditor, PropertyValue, setProperty } from '../components/PageProperties'
+import { Popover } from '../components/Popover'
 import { LineIcon, parseSymbol } from '../icons'
 import { TableScrollbar } from './TableScrollbar'
 
@@ -166,10 +166,10 @@ function BoardTag({ text, color, dot }: { text: string; color?: string; dot?: bo
 
 const parts = (text: string) => text.split(/,\s+/).map((p) => p.trim()).filter(Boolean)
 
-/** Is it a multi-select, or a property with several persons on a page? */
-const holdsSeveral = (rows: ReportRow[], col: string) => rows.some((r) => find(r.values, col)?.type === 'multiselect' || find(r.values, col)?.people)
+/** Is it a multi-select, a file property, or one with several persons on a page? */
+const holdsSeveral = (rows: ReportRow[], col: string) => rows.some((r) => ['multiselect', 'file'].includes(find(r.values, col)?.type ?? '') || find(r.values, col)?.people)
 
-/** Does this property hold lists: a multi-select, several persons, or text like `Ann, Ben`? */
+/** Does this property hold lists: a multi-select, files, several persons, or text like `Ann, Ben`? */
 function isList(rows: ReportRow[], col: string) {
   if (holdsSeveral(rows, col)) return true
   let several = false
@@ -190,7 +190,7 @@ type LabelColors = (property: string, value: string) => string | undefined
 function ReportValue({ row, col, list, short, colors }: { row: ReportRow; col: string; list: boolean; short?: boolean; colors: LabelColors }) {
   const prop = find(row.values, col)
   const text = find(row.properties, col) ?? ''
-  if (text && prop?.type === 'user') return <PropertyValue prop={prop} />
+  if (text && (prop?.type === 'user' || prop?.type === 'file')) return <PropertyValue prop={prop} />
   if (text && prop?.type === 'select') return <BoardTag text={text} color={colors(col, text)} />
   if (text && (list || (short && (!prop || prop.type === 'text') && parts(text).every((p) => p.length <= 32)))) return <>{parts(text).map((p, i) => <BoardTag key={i} text={p} color={colors(col, p)} />)}</>
   return prop && prop.value !== null ? <PropertyValue prop={prop} /> : <>{text}</>
@@ -209,6 +209,7 @@ function valuesOf(r: ReportRow, group: string, list: boolean) {
   const text = find(r.properties, group) ?? ''
   const prop = find(r.values, group)
   // not from the text: a name can have a comma
+  if (text && prop?.type === 'file') return prop.files?.map((f) => f.filename) ?? [text]
   if (text && prop?.type === 'user') return prop.people?.filter((name) => name !== null) ?? [text]
   return list && text ? parts(text) : [text]
 }
@@ -221,10 +222,6 @@ function withColumn(columns: BoardColumn[], column: BoardColumn) {
 
 /** The type the pages of a report give a property. */
 const typeOf = (rows: ReportRow[], col: string) => rows.map((r) => find(r.values, col)?.type).find(Boolean)
-
-/** Sets one property of a page; its others stay as they are. */
-const setProperty = (id: string, key: string, type: PropertyType, value: PropertyData) => changeProperties(id, (now) =>
-  now.some((p) => same(p.key, key)) ? now.map((p) => (same(p.key, key) ? { ...p, value } : p)) : [...now, { key, type, value }])
 
 /** Adds a page below `under`. A report lists only pages with properties, so it gets some, if empty. */
 async function addPage(under: Page, title: string, properties: { key: string; type: PropertyType; value: PropertyData }[]) {
@@ -445,96 +442,6 @@ function PageLink({ page, direct, onOpen, children, ...rest }: { page: ReportRow
   return <>{link}<button className="preview-btn" title={tr('Open beside this page')} aria-label={tr('Open “{title}” beside this page', { title: page.title })} onClick={() => onOpen(page)}><PanelRight size={14} aria-hidden="true" /></button></>
 }
 
-/** Changes a property in the cell of a report. Enter, Tab and a click elsewhere save, Escape
- *  doesn't. It is outside the table, which would cut it off where it scrolls. */
-function CellEditor({ cell, name, type, initial, suggestions, colorOf, onSave, onClose }: { cell: HTMLElement; name: string; type: PropertyType; initial?: PageProperty; suggestions: string[]; colorOf: (label: string) => string; onSave: (value: PropertyData) => Promise<boolean>; onClose: () => void }) {
-  const box = useRef<HTMLDivElement>(null)
-  const [value, setValue] = useState<PropertyData>(initial?.value ?? null)
-  const [label, setLabel] = useState(initial?.label ?? null)
-  const [place, setPlace] = useState(() => cell.getBoundingClientRect())
-  const busy = useRef(false)
-  const refused = useRef<PropertyData | undefined>(undefined)
-  const save = async (v: PropertyData, leaving = false) => {
-    if (busy.current) return
-    const input = box.current?.querySelector('input')
-    // half a number or date, or a name nobody was picked for: no value to save
-    if (input?.validity.badInput || (v === null && (type === 'user' || type === 'page') && input?.value.trim())) {
-      if (leaving) onClose()
-      return
-    }
-    const next = v === '' || (Array.isArray(v) && !v.length) ? null : v
-    if (String(next ?? '') === String(initial?.value ?? '') || (leaving && refused.current === next)) return onClose()
-    busy.current = true
-    if (await onSave(next)) onClose()
-    else refused.current = next
-    busy.current = false
-  }
-  const now = useRef({ leave: () => {}, close: onClose })
-  now.current = { leave: () => void save(value, true), close: onClose }
-  const focus = () => (box.current?.querySelector<HTMLElement>('input, textarea') ?? box.current?.querySelector('button'))?.focus({ preventScroll: true })
-  useEffect(() => {
-    const away = (e: PointerEvent) => { if (!box.current?.contains(e.target as Node)) now.current.leave() }
-    // on the document: the focus is lost when the button that had it goes away
-    const key = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return
-      e.stopPropagation()
-      now.current.close()
-    }
-    const move = () => { if (cell.isConnected) setPlace(cell.getBoundingClientRect()) }
-    document.addEventListener('pointerdown', away, true)
-    document.addEventListener('keydown', key, true)
-    window.addEventListener('scroll', move, true)
-    window.addEventListener('resize', move)
-    return () => {
-      document.removeEventListener('pointerdown', away, true)
-      document.removeEventListener('keydown', key, true)
-      window.removeEventListener('scroll', move, true)
-      window.removeEventListener('resize', move)
-    }
-  }, [cell])
-  // at first, and when a person or page was taken out
-  useEffect(() => {
-    if (!box.current?.contains(document.activeElement)) focus()
-  }, [value])
-  const width = Math.min(Math.max(place.width, 240), window.innerWidth - 16)
-  const left = document.documentElement.dir === 'rtl' ? place.right - width : place.left
-  const above = place.top > window.innerHeight * 0.6
-  const top = Math.max(8, place.top)
-  return createPortal(
-    <div
-      ref={box}
-      className="cell-editor card"
-      role="dialog"
-      aria-label={name}
-      style={{
-        width,
-        left: Math.max(8, Math.min(left, window.innerWidth - width - 8)),
-        ...(above ? { bottom: Math.max(8, window.innerHeight - place.bottom), maxHeight: '60vh' } : { top, maxHeight: window.innerHeight - top - 8 }),
-      }}
-      onKeyDown={(e) => {
-        e.stopPropagation()
-        const stops = [...e.currentTarget.querySelectorAll<HTMLElement>('input, textarea, button, a')]
-        if (e.key === 'Tab' ? e.target === stops.at(e.shiftKey ? 0 : -1) : e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && !(e.target as Element).closest('button, a')) {
-          e.preventDefault()
-          void save(value, e.key === 'Tab')
-        }
-      }}
-    >
-      <ValueInput
-        type={type}
-        value={value}
-        label={label}
-        people={initial?.people}
-        suggestions={suggestions}
-        onChange={(v, l) => { setValue(v); setLabel(l ?? null) }}
-        onPick={(v) => void save(v)}
-        colorOf={colorOf}
-      />
-    </div>,
-    document.body,
-  )
-}
-
 /** A click in the cell is not for the editor around the report, which would select the report. (It
  *  listens to the page itself, so React's own events come too late.) */
 function keepSelection(cell: HTMLElement | null) {
@@ -602,7 +509,7 @@ function PropertiesTable({ rows, columns, title, group, groups, colors, memory, 
       }
     })
   }
-  // people and linked pages have no value that a group's name could give a new page
+  // people, files and linked pages have no value that a group's name could give a new page
   const canAdd = (value: string) => !!addUnder && (!value || canHoldLabel(typeOf(rows, group) ?? 'select'))
   const addLine = (value: string) => canAdd(value) && (
     <tr className="table-add">
@@ -667,6 +574,7 @@ function PropertiesTable({ rows, columns, title, group, groups, colors, memory, 
       <CellEditor
         key={`${editing.row.page.id} ${editing.col}`}
         cell={editing.cell}
+        page={editing.row.page.id}
         name={tr('Change {property} of “{title}”', { property: editing.col, title: editing.row.page.title })}
         type={find(editing.row.values, editing.col)?.type ?? typeOf(rows, editing.col) ?? 'text'}
         initial={find(editing.row.values, editing.col)}
@@ -907,36 +815,6 @@ function useReorder<T>(list: T[], onChange: (next: T[], to: number) => void) {
     onDrop: (e: React.DragEvent) => { if (from !== null) { e.preventDefault(); e.stopPropagation(); if (from !== i) onChange(placed(list, from, i), i) } end() },
     onDragEnd: end,
   })
-}
-
-/** A button with a panel below it; a click elsewhere or Escape closes it. */
-function Popover({ open, onOpen, icon, title, start, children }: { open: boolean; onOpen: (open: boolean) => void; icon: React.ReactNode; title: string; start?: boolean; children: React.ReactNode }) {
-  const box = useRef<HTMLDivElement>(null)
-  const close = useRef(onOpen)
-  close.current = onOpen
-  useEffect(() => {
-    if (!open) return
-    const away = (e: PointerEvent) => { if (!box.current?.contains(e.target as Node)) close.current(false) }
-    // on the document: the focus is lost when the button that had it goes away
-    const key = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return
-      e.stopPropagation()
-      close.current(false)
-      box.current?.querySelector('button')?.focus()
-    }
-    document.addEventListener('pointerdown', away, true)
-    document.addEventListener('keydown', key, true)
-    return () => {
-      document.removeEventListener('pointerdown', away, true)
-      document.removeEventListener('keydown', key, true)
-    }
-  }, [open])
-  return (
-    <div className="view-pop" ref={box}>
-      <button className="icon-btn" title={title} aria-expanded={open} onClick={() => onOpen(!open)}>{icon}</button>
-      {open && <div className="dropdown menu view-menu" data-start={start || undefined} role="group" aria-label={title}>{children}</div>}
-    </div>
-  )
 }
 
 type BoardColumn = { name: string; color: string }
@@ -1205,7 +1083,7 @@ function TaskFilter({ params, status, onSave }: { params: Params; status: string
       <label className="field">
         <span>{tr('Tasks')}</span>
         <select className="select" value={st} onChange={(e) => setSt(e.target.value)}>
-          <option value="open">{tr('Open')}</option>
+          <option value="open">{tr('Open [[task filter]]')}</option>
           <option value="done">{tr('Completed')}</option>
           <option value="all">{tr('All')}</option>
         </select>

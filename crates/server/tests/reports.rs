@@ -712,3 +712,77 @@ async fn properties_with_several_people() {
         assert_eq!(titles(rows, |r| &r["title"]), want, "{cql}");
     }
 }
+
+/// A file property holds attachments of its page: found by each of them, without deleted ones,
+/// and a copy of the page has its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn file_properties() {
+    let app = common::spawn().await;
+    let owner = app.setup().await;
+    app.post(&owner, "/spaces", json!({"key": "PRJ", "name": "Projects"})).await;
+    let mut ids = std::collections::HashMap::new();
+    for title in ["Apollo", "Borealis"] {
+        let (_, page) = app.post(&owner, "/pages", json!({"spaceKey": "PRJ", "title": title})).await;
+        ids.insert(title, page["id"].as_str().unwrap().to_string());
+    }
+    let upload = |title: &str, name: &'static str| {
+        let url = app.url(&format!("/pages/{}/attachments", ids[title]));
+        let owner = &owner;
+        async move {
+            let form = reqwest::multipart::Form::new().part("file", reqwest::multipart::Part::bytes(name.as_bytes().to_vec()).file_name(name));
+            let rows: Value = owner.post(url).multipart(form).send().await.unwrap().json().await.unwrap();
+            rows[0]["id"].as_str().unwrap().to_string()
+        }
+    };
+    let plan = upload("Apollo", "Plan, final.pdf").await;
+    let photo = upload("Apollo", "photo.png").await;
+    let foreign = upload("Borealis", "other.txt").await;
+    let path = |page: &str| format!("/pages/{page}/properties");
+    let papers =
+        |value: Value| json!({"properties": [{"key": "Papers", "type": "file", "value": value}, {"key": "Status", "type": "select", "value": "Open"}]});
+
+    let (st, r) = app.put(&owner, &path(&ids["Apollo"]), papers(json!([photo, plan, photo]))).await;
+    assert_eq!(st, 200, "{r}");
+    let file = |id: &str, name: &str, kind: &str| json!({"id": id, "filename": name, "mediaType": kind});
+    let want = json!([file(&photo, "photo.png", "image/png"), file(&plan, "Plan, final.pdf", "application/pdf")]);
+    assert_eq!((&r["properties"][0]["value"], &r["properties"][0]["files"]), (&json!([photo, plan]), &want));
+    for (bad, why) in [(json!([foreign]), "of another page"), (json!(["photo.png"]), "a name"), (json!([1]), "a number"), (json!({}), "no list")] {
+        let (st, _) = app.put(&owner, &path(&ids["Apollo"]), papers(bad)).await;
+        assert_eq!(st, 400, "{why}");
+    }
+    for empty in [json!(null), json!([])] {
+        let (st, r) = app.put(&owner, &path(&ids["Borealis"]), papers(empty)).await;
+        assert_eq!((st, &r["properties"][0]["value"]), (200, &Value::Null));
+    }
+
+    // reports and CQL: each of the files, whole names only
+    for (name, want) in [("photo.png", 1), ("Plan, final.pdf", 1), ("Plan", 0), ("final.pdf", 0)] {
+        let (_, r) = app.get(&owner, &format!("/reports/properties?spaces=PRJ&where={}", urlencode(&format!("Papers = {name}")))).await;
+        assert_eq!(r["rows"].as_array().unwrap().len(), want, "{name}: {r}");
+        let (st, r) = app.get(&owner, &format!("/reports/pages?cql={}", urlencode(&format!("property[Papers] = \"{name}\"")))).await;
+        assert_eq!(st, 200, "{r}");
+        let rows = if r.is_array() { &r } else { &r["pages"] };
+        assert_eq!(rows.as_array().unwrap().len(), want, "{name}: {r}");
+    }
+
+    // copies: with attachments they have their own, without them none
+    for with in [true, false] {
+        let (st, copy) = app.post(&owner, &format!("/pages/{}/copy", ids["Apollo"]), json!({"includeAttachments": with})).await;
+        assert_eq!(st, 201, "{copy}");
+        let copy = copy["id"].as_str().unwrap();
+        let (_, c) = app.get(&owner, &path(copy)).await;
+        let (_, own) = app.get(&owner, &format!("/pages/{copy}/attachments")).await;
+        let own: Vec<&Value> = own.as_array().unwrap().iter().map(|a| &a["id"]).collect();
+        let files: Vec<&Value> = c["properties"][0]["files"].as_array().map(|f| f.iter().map(|f| &f["id"]).collect()).unwrap_or_default();
+        assert_eq!(files.len(), if with { 2 } else { 0 }, "{c}");
+        assert!(files.iter().all(|f| own.contains(f) && **f != json!(photo) && **f != json!(plan)), "{c}");
+        assert_eq!(c["properties"][0]["value"].is_null(), !with);
+    }
+
+    // a deleted file leaves the property, and a page view from before can still save
+    assert_eq!(owner.delete(app.url(&format!("/attachments/{photo}"))).send().await.unwrap().status(), 204);
+    let (_, r) = app.get(&owner, &path(&ids["Apollo"])).await;
+    assert_eq!(r["properties"][0]["value"], json!([plan]));
+    let (st, r) = app.put(&owner, &path(&ids["Apollo"]), papers(json!([photo, plan]))).await;
+    assert_eq!((st, &r["properties"][0]["value"]), (200, &json!([plan])));
+}

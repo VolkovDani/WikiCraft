@@ -275,19 +275,27 @@ export interface Page {
   draft?: boolean
 }
 
-export type PropertyType = 'text' | 'number' | 'date' | 'user' | 'select' | 'multiselect' | 'url' | 'page'
+export type PropertyType = 'text' | 'number' | 'date' | 'user' | 'select' | 'multiselect' | 'url' | 'page' | 'file'
 
 export type PropertyData = string | number | string[] | null
 
 export interface PageProperty {
   key: string
   type: PropertyType
-  /** text, select, url and date strings, numbers, user and page ids, the labels of a multi-select, the ids of several persons; null = empty */
+  /** text, select, url and date strings, numbers, user and page ids, the labels of a multi-select, the ids of several persons or of files; null = empty */
   value: PropertyData
   /** the person's name or the linked page's title (null when gone or not visible) */
   label: string | null
   /** the name of each person when there are several (null: gone) */
   people?: (string | null)[]
+  /** the files of a file property: attachments of the page */
+  files?: PropertyFile[]
+}
+
+export interface PropertyFile {
+  id: string
+  filename: string
+  mediaType: string
 }
 
 export interface InlineComment {

@@ -2383,6 +2383,135 @@ test('a multi-select property takes several labels, and a board shows the page i
   await ctx.close()
 })
 
+test('a value is changed with a click on it, and a property is only removed after a question', async ({ browser }) => {
+  const ctx = await browser.newContext({ storageState: ownerState })
+  const headers = { 'x-wikicraft': '1' }
+  const r = await ctx.request.post('/api/pages', { headers, data: { spaceKey: 'PRODUCT', title: 'Click to change', markdown: 'x' } })
+  const id = (await r.json()).id as string
+  const other = (await (await ctx.request.post('/api/pages', { headers, data: { spaceKey: 'PRODUCT', title: 'Click to compare', markdown: 'x' } })).json()).id as string
+  await ctx.request.put(`/api/pages/${other}/properties`, { headers, data: { properties: [{ key: 'Phase', type: 'select', value: 'Review' }, { key: 'Team', type: 'multiselect', value: ['Ann', 'Ben'] }, { key: 'See', type: 'page', value: id }] } })
+  await ctx.request.put(`/api/pages/${id}/properties`, { headers, data: { properties: [
+    { key: 'Phase', type: 'select', value: 'Plan' }, { key: 'Team', type: 'multiselect', value: ['Ann'] }, { key: 'Site', type: 'url', value: 'https://example.com/' }, { key: 'Notes', type: 'text', value: null }, { key: 'Due', type: 'date', value: '2026-09-30' },
+  ] } })
+  const saved = async () => Object.fromEntries((await (await ctx.request.get(`/api/pages/${id}/properties`)).json()).properties.map((p: { key: string; value: unknown }) => [p.key, p.value]))
+  const page = await ctx.newPage()
+  await page.goto(`/pages/${id}`)
+  const props = page.getByRole('table', { name: 'Page properties' })
+  const value = (key: string) => props.getByRole('row').filter({ has: page.getByRole('rowheader', { name: key }) }).getByRole('cell')
+  const editor = page.locator('.cell-editor')
+
+  // a select: one click opens the values, one picks and saves
+  await value('Phase').getByText('Plan').click()
+  await editor.getByRole('button', { name: 'Review' }).click()
+  await expect(editor).toHaveCount(0)
+  await expect(value('Phase')).toContainText('Review')
+  await expect(props.getByRole('button', { name: 'Change Phase' })).toBeFocused()
+  // several labels: a click elsewhere saves
+  await value('Team').getByText('Ann').click()
+  await editor.getByRole('button', { name: 'Ben' }).click()
+  await page.getByPlaceholder('Untitled').click()
+  await expect(value('Team').locator('.prop-chip')).toHaveText(['Ann', 'Ben'])
+  // with the keyboard, and Escape leaves it as it was
+  await props.getByRole('button', { name: 'Change Notes' }).press('Enter')
+  await editor.getByRole('textbox').fill('First')
+  await page.keyboard.press('Enter')
+  await expect(value('Notes')).toContainText('First')
+  await value('Notes').click()
+  await editor.getByRole('textbox').fill('Second')
+  await page.keyboard.press('Escape')
+  await expect(editor).toHaveCount(0)
+  await expect(value('Notes')).toContainText('First')
+  // a date: the click opens the calendar too
+  await page.evaluate(() => {
+    const w = window as unknown as { pickers: number }
+    w.pickers = 0
+    HTMLInputElement.prototype.showPicker = () => { w.pickers++ }
+  })
+  await value('Due').getByText('Sep 30, 2026').click()
+  await expect(editor.getByLabel('Value')).toBeFocused()
+  expect(await page.evaluate(() => (window as unknown as { pickers: number }).pickers)).toBe(1)
+  await editor.getByLabel('Value').fill('2026-10-05')
+  await page.keyboard.press('Enter')
+  await expect(value('Due')).toContainText('Oct 5, 2026')
+  // a link in a value is still a link
+  const opened = page.waitForEvent('popup')
+  await value('Site').getByRole('link').click()
+  await (await opened).close()
+  await expect(editor).toHaveCount(0)
+  expect(await saved()).toEqual({ Phase: 'Review', Team: ['Ann', 'Ben'], Site: 'https://example.com/', Notes: 'First', Due: '2026-10-05' })
+
+  // removing is in the menu of the name, and asks first
+  const remove = async () => {
+    await props.getByRole('button', { name: 'Team', exact: true }).click()
+    await props.getByRole('button', { name: 'Remove from this page…' }).click()
+  }
+  page.once('dialog', (d) => { expect(d.message()).toContain('Team'); void d.dismiss() })
+  await remove()
+  await expect(value('Team')).toContainText('Ben')
+  expect(await saved()).toHaveProperty('Team')
+  page.once('dialog', (d) => void d.accept())
+  await remove()
+  await expect(props.getByRole('row')).toHaveCount(4)
+  expect(await saved()).not.toHaveProperty('Team')
+  // rename it there too
+  await props.getByRole('button', { name: 'Phase', exact: true }).click()
+  await props.getByRole('button', { name: 'Edit name and type' }).click()
+  await expect(props.getByRole('button', { name: 'Remove', exact: true })).toHaveCount(0)
+  await page.getByLabel('Property name').fill('Stage of work')
+  await props.getByRole('button', { name: 'Save' }).click()
+  await expect(value('Stage of work')).toContainText('Review')
+
+  // on to the next value while the first is still being saved: both are kept
+  await page.route('**/api/pages/*/properties', async (route) => {
+    if (route.request().method() === 'PUT') await new Promise((r) => setTimeout(r, 700))
+    await route.continue()
+  })
+  await value('Notes').click()
+  await editor.getByRole('textbox').fill('Third')
+  await value('Due').click()
+  await editor.getByLabel('Value').fill('2026-11-02')
+  await expect(value('Notes')).toContainText('Third')
+  await expect(editor.getByLabel('Value')).toHaveValue('2026-11-02')
+  await expect(editor.getByLabel('Value')).toBeFocused()
+  // a type changed by somebody else in the meantime stays
+  await ctx.request.put(`/api/pages/${id}/properties`, { headers, data: { properties: [{ key: 'Notes', type: 'text', value: 'Third' }, { key: 'Due', type: 'text', value: 'soon' }, { key: 'Site', type: 'url', value: null }] } })
+  await editor.getByLabel('Value').press('Enter')
+  await expect(editor).toHaveCount(0)
+  expect((await (await ctx.request.get(`/api/pages/${id}/properties`)).json()).properties).toMatchObject([{ key: 'Notes' }, { key: 'Due', type: 'text', value: '2026-11-02' }, { key: 'Site' }])
+  await page.unroute('**/api/pages/*/properties')
+
+  // removing one leaves the one that is being edited open
+  await props.getByRole('button', { name: 'Due', exact: true }).click()
+  await props.getByRole('button', { name: 'Edit name and type' }).click()
+  await page.getByLabel('Property name').fill('Deadline')
+  page.once('dialog', (d) => void d.accept())
+  await props.getByRole('button', { name: 'Notes', exact: true }).click()
+  await props.getByRole('button', { name: 'Remove from this page…' }).click()
+  await expect(value('Notes')).toHaveCount(0)
+  await expect(page.getByLabel('Property name')).toHaveValue('Deadline')
+  await props.getByRole('button', { name: 'Save' }).click()
+  await expect(value('Deadline')).toContainText('2026-11-02')
+
+  // what is being typed isn't taken along to another page
+  await page.goto(`/pages/${other}`)
+  await expect(value('Phase')).toContainText('Review')
+  await value('See').getByRole('link', { name: 'Click to change' }).click()
+  await expect(value('Deadline')).toContainText('2026-11-02')
+  await value('Deadline').click()
+  await editor.getByRole('textbox').fill('lost')
+  await page.goBack()
+  await expect(value('Phase')).toContainText('Review')
+  await expect(editor).toHaveCount(0)
+
+  // while the page is only read, a click changes nothing
+  await page.getByRole('button', { name: 'Done editing', exact: true }).click()
+  await expect(value('Phase')).toContainText('Review')
+  await expect(props.locator('.cell-edit')).toHaveCount(0)
+  await value('Phase').getByText('Review').click()
+  await expect(editor).toHaveCount(0)
+  await ctx.close()
+})
+
 test('a person property takes several people, in the panel and in the cells of a report', async ({ browser }) => {
   const ctx = await browser.newContext({ storageState: ownerState })
   const headers = { 'x-wikicraft': '1' }
@@ -2454,6 +2583,85 @@ test('a person property takes several people, in the panel and in the cells of a
   await expect(column('Lee, Quincy')).toContainText('Valve block')
   await expect(column('Odette Marsh')).toContainText('Pump station')
   await expect(column('Odette Marsh')).not.toContainText('Valve block')
+  await ctx.close()
+})
+
+test('a file property holds files of the page, uploaded or picked in the panel and in the cells of a report', async ({ browser }) => {
+  const ctx = await browser.newContext({ storageState: ownerState })
+  const headers = { 'x-wikicraft': '1' }
+  const create = async (title: string, parentId?: string) => {
+    const r = await ctx.request.post('/api/pages', { headers, data: { spaceKey: 'PRODUCT', title, parentId, markdown: title } })
+    expect(r.status()).toBe(201)
+    return (await r.json()).id as string
+  }
+  const report = await create('Certificates')
+  const pump = await create('Pump P1', report)
+  const valve = await create('Valve V1', report)
+  await ctx.request.put(`/api/pages/${valve}/properties`, { headers, data: { properties: [{ key: 'Papers', type: 'file', value: null }] } })
+  await ctx.request.put(`/api/pages/${report}/content`, { headers, data: { content: { type: 'doc', content: [{ type: 'macro', attrs: { name: 'detailssummary', params: { parent: '@self' } } }] } } })
+  const file = (name: string) => ({ name, mimeType: 'text/plain', buffer: Buffer.from(name) })
+  const names = async (id: string) => ((await (await ctx.request.get(`/api/pages/${id}/properties`)).json()).properties[0].files ?? []).map((f: { filename: string }) => f.filename)
+
+  const page = await ctx.newPage()
+  await page.goto(`/pages/${pump}`)
+  await page.getByRole('button', { name: 'More' }).click()
+  await page.getByText('Add property').click()
+  await page.getByLabel('Property name').fill('Papers')
+  await expect(page.getByLabel('Property type')).toHaveValue('file')
+  const props = page.getByRole('table', { name: 'Page properties' })
+  await props.locator('input[type=file]').setInputFiles([file('manual.txt'), file('test report.txt')])
+  await expect(props.getByRole('button', { name: /^Remove / })).toHaveCount(2)
+  await props.getByRole('button', { name: 'Remove manual.txt' }).click()
+  // it is still attached to the page, and can be picked again
+  await props.getByRole('option', { name: 'manual.txt' }).click()
+  await props.getByRole('button', { name: 'Save' }).click()
+  await expect(props.getByRole('link')).toHaveText([/test report\.txt/, /manual\.txt/])
+  expect(await names(pump)).toEqual(['test report.txt', 'manual.txt'])
+  // another type and back: what is listed is what is saved
+  await props.getByRole('button', { name: 'Papers', exact: true }).click()
+  await props.getByRole('button', { name: 'Edit name and type' }).click()
+  await expect(props.getByRole('button', { name: /^Remove / })).toHaveCount(2)
+  await page.getByLabel('Property type').selectOption('text')
+  await page.getByLabel('Property type').selectOption('file')
+  await expect(props.getByRole('option', { name: 'manual.txt' })).toBeVisible()
+  await expect(props.getByRole('button', { name: /^Remove / })).toHaveCount(0)
+  await props.getByRole('button', { name: 'Cancel' }).click()
+
+  // in the cell of a report: a click elsewhere waits for the upload, then saves
+  await page.goto(`/pages/${report}`)
+  const cell = (title: string) => page.getByRole('row', { name: title }).getByRole('cell').nth(1)
+  await expect(cell('Pump P1').getByRole('link')).toHaveCount(2, { timeout: 20_000 })
+  await page.getByRole('button', { name: 'Change Papers of “Valve V1”' }).click()
+  const editor = page.getByRole('dialog', { name: 'Papers' })
+  let go = () => {}
+  const held = new Promise<void>((resolve) => { go = resolve })
+  await page.route('**/attachments', async (route) => { if (route.request().method() === 'POST') await held; await route.continue() })
+  await editor.locator('input[type=file]').setInputFiles(file('drawing.txt'))
+  await expect(editor.getByRole('button', { name: 'Uploading…' })).toBeVisible()
+  await page.getByPlaceholder('Untitled').click()
+  await expect(editor).toBeVisible()
+  go()
+  await expect(editor.getByRole('button', { name: 'Remove drawing.txt' })).toBeVisible()
+  await page.getByPlaceholder('Untitled').click()
+  await expect(editor).toHaveCount(0)
+  await expect(cell('Valve V1').getByRole('link')).toHaveText([/drawing\.txt/])
+  const href = await cell('Valve V1').getByRole('link').getAttribute('href')
+  expect(await (await ctx.request.get(href!)).text()).toBe('drawing.txt')
+  expect(await names(valve)).toEqual(['drawing.txt'])
+
+  // another cell opened during the upload: the file still gets into the first one
+  const again = new Promise<void>((resolve) => { go = resolve })
+  await page.unroute('**/attachments')
+  await page.route('**/attachments', async (route) => { if (route.request().method() === 'POST') await again; await route.continue() })
+  await page.getByRole('button', { name: 'Change Papers of “Valve V1”' }).click()
+  await editor.locator('input[type=file]').setInputFiles(file('late.txt'))
+  await expect(editor.getByRole('button', { name: 'Uploading…' })).toBeVisible()
+  await page.getByRole('button', { name: 'Change Papers of “Pump P1”' }).click({ force: true })
+  await expect(page.getByRole('dialog', { name: 'Change Papers of “Pump P1”' })).toBeVisible()
+  go()
+  await expect(cell('Valve V1').getByRole('link')).toHaveText([/drawing\.txt/, /late\.txt/])
+  expect(await names(valve)).toEqual(['drawing.txt', 'late.txt'])
+  expect(await names(pump)).toEqual(['test report.txt', 'manual.txt'])
   await ctx.close()
 })
 
@@ -2609,12 +2817,14 @@ test('the page of a row or card opens beside the report', async ({ browser }) =>
   await open('Preview two')
   await expect(preview).toHaveCount(1)
   // a property changed here is changed in the table
-  await preview.getByRole('button', { name: 'Stage' }).click()
+  await preview.getByRole('button', { name: 'Stage', exact: true }).click()
+  await preview.getByRole('button', { name: 'Edit name and type' }).click()
   await preview.locator('.page-props').getByRole('textbox').last().fill('Late')
   // Escape is for the input first
   await page.keyboard.press('Escape')
   await expect(preview).toContainText('Early')
-  await preview.getByRole('button', { name: 'Stage' }).click()
+  await preview.getByRole('button', { name: 'Stage', exact: true }).click()
+  await preview.getByRole('button', { name: 'Edit name and type' }).click()
   await preview.locator('.page-props').getByRole('textbox').last().fill('Late')
   // meanwhile somebody else changes the page: both changes stay
   await ctx.request.put(`/api/pages/${two}/properties`, { headers, data: { properties: [{ key: 'Stage', type: 'text', value: 'Early' }, { key: 'Reviewer', type: 'text', value: 'Dee' }] } })
@@ -2635,6 +2845,87 @@ test('the page of a row or card opens beside the report', async ({ browser }) =>
   await preview.getByRole('link', { name: 'Open page' }).click()
   await expect(preview).toHaveCount(0)
   await expect(page.locator('.page-title')).toHaveValue('Preview one')
+  await ctx.close()
+})
+
+test('the preview beside a report gets the width that is dragged, and keeps it', async ({ browser }) => {
+  const ctx = await browser.newContext({ storageState: ownerState, viewport: { width: 1280, height: 800 } })
+  const page = await ctx.newPage()
+  const headers = { 'x-wikicraft': '1' }
+  const create = async (title: string, parentId?: string) => {
+    const r = await ctx.request.post('/api/pages', { headers, data: { spaceKey: 'PRODUCT', title, markdown: `Text of ${title}`, parentId } })
+    expect(r.status()).toBe(201)
+    return (await r.json()).id as string
+  }
+  const parent = await create('Width tasks')
+  const task = await create('Width one', parent)
+  await ctx.request.put(`/api/pages/${task}/properties`, { headers, data: { properties: [{ key: 'Stage', type: 'text', value: 'Early' }] } })
+  const report = { type: 'macro', attrs: { name: 'detailssummary', params: { parent: '@self', views: JSON.stringify([{ name: 'List', openIn: 'side' }]) } } }
+  await ctx.request.put(`/api/pages/${parent}/content`, { headers, data: { content: { type: 'doc', content: [report, { type: 'paragraph' }] } } })
+  await page.goto(`/pages/${parent}`)
+  const preview = page.locator('.page-preview')
+  const edge = page.getByRole('separator', { name: 'Preview width' })
+  const width = async () => Math.round((await preview.boundingBox())!.width)
+  const open = async () => {
+    await page.locator('tr.table-row').getByRole('link', { name: 'Width one' }).click()
+    await expect(preview).toContainText('Text of Width one')
+  }
+  await open()
+  const standard = await width()
+  expect(standard).toBe(Math.round(1280 * 0.48))
+  const drag = async (to: number) => {
+    const box = (await edge.boundingBox())!
+    await page.mouse.move(box.x + box.width / 2, 400)
+    await page.mouse.down()
+    await page.mouse.move(to, 400, { steps: 5 })
+    await page.mouse.up()
+  }
+  await drag(480)
+  await expect.poll(width).toBe(800)
+  // not narrower than can be read
+  await drag(1200)
+  await expect.poll(width).toBe(360)
+  await edge.focus()
+  await page.keyboard.press('ArrowLeft')
+  await expect.poll(width).toBe(376)
+  await expect(edge).toHaveAttribute('aria-valuenow', '376')
+  // the next preview has it too, also after a reload; the window in the centre has its own width
+  await page.reload()
+  await open()
+  expect(await width()).toBe(376)
+  await preview.getByRole('button', { name: 'Show in the centre' }).click()
+  await expect(edge).toHaveCount(0)
+  expect(await width()).toBe(860)
+  await preview.getByRole('button', { name: 'Show beside the page' }).click()
+  await expect.poll(width).toBe(376)
+  // in a smaller window it leaves some of the page, and is back in the larger one
+  await drag(20)
+  await expect.poll(width).toBe(1178)
+  await page.setViewportSize({ width: 1000, height: 800 })
+  await expect.poll(width).toBe(920)
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await expect.poll(width).toBe(1178)
+  // a drag in the smaller window starts from the width it has there
+  await page.setViewportSize({ width: 1000, height: 800 })
+  await expect.poll(width).toBe(920)
+  await drag(300)
+  await expect.poll(async () => Math.abs((await width()) - 700)).toBeLessThan(3)
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await expect(edge).toHaveAttribute('aria-valuemax', '1178')
+  await edge.dblclick()
+  await expect.poll(width).toBe(standard)
+
+  // the navigation is resized the same way
+  await page.keyboard.press('Escape')
+  await expect(preview).toHaveCount(0)
+  const sidebar = page.locator('#navigation-sidebar')
+  const side = page.getByRole('separator', { name: 'Navigation sidebar width' })
+  const before = Math.round((await sidebar.boundingBox())!.width)
+  await side.focus()
+  await page.keyboard.press('ArrowRight')
+  await expect.poll(async () => Math.round((await sidebar.boundingBox())!.width)).toBe(before + 16)
+  await side.dblclick()
+  await expect.poll(async () => Math.round((await sidebar.boundingBox())!.width)).toBe(280)
   await ctx.close()
 })
 
@@ -2667,7 +2958,8 @@ test('a view can open its pages at the side or in the centre with a click on the
   const box = (await dialog.boundingBox())!
   expect(Math.abs(box.x + box.width / 2 - page.viewportSize()!.width / 2)).toBeLessThan(2)
   // to the side and back; what is being typed stays
-  await dialog.getByRole('button', { name: 'Stage' }).click()
+  await dialog.getByRole('button', { name: 'Stage', exact: true }).click()
+  await dialog.getByRole('button', { name: 'Edit name and type' }).click()
   await dialog.locator('.page-props').getByRole('textbox').last().fill('Late')
   await dialog.getByRole('button', { name: 'Show beside the page' }).click()
   await expect(dialog).toHaveCount(0)

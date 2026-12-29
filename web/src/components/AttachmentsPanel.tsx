@@ -74,6 +74,9 @@ export default function AttachmentsPanel({ page, onClose }: { page: Page; onClos
                 if (!confirm(t('Delete {filename}?', { filename: a.filename }))) return
                 await api.del(`/attachments/${a.id}`)
                 qc.invalidateQueries({ queryKey: ['attachments', page.id] })
+                // it can be in a property
+                qc.invalidateQueries({ queryKey: ['page', page.id] })
+                qc.invalidateQueries({ queryKey: ['report-props'] })
               }}
             >
               <Trash2 size={14} />

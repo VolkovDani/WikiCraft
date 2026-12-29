@@ -126,6 +126,9 @@ async fn export_and_restore_a_space() {
         .await;
     assert_eq!(st, 200);
     let (_, me) = app.get(&owner, "/me").await;
+    let form = reqwest::multipart::Form::new().part("file", reqwest::multipart::Part::bytes(b"notes".to_vec()).file_name("field notes.txt"));
+    let rows: Value = owner.post(app.url(&format!("/pages/{guide}/attachments"))).multipart(form).send().await.unwrap().json().await.unwrap();
+    let notes = rows[0]["id"].as_str().unwrap().to_string();
     let (st, _) = app
         .put(
             &owner,
@@ -138,7 +141,8 @@ async fn export_and_restore_a_space() {
                 {"key": "Next", "type": "page", "value": setup},
                 {"key": "Spec", "type": "url", "value": "https://example.com/spec"},
                 {"key": "Team", "type": "multiselect", "value": ["Ann", "Ben"]},
-                {"key": "Pair", "type": "user", "value": [member_id, me["user"]["id"]]}
+                {"key": "Pair", "type": "user", "value": [member_id, me["user"]["id"]]},
+                {"key": "Files", "type": "file", "value": [notes]}
             ]}),
         )
         .await;
@@ -173,6 +177,7 @@ async fn export_and_restore_a_space() {
     assert!(guide_html.contains("href=\"Setup-%20step%201-2.html#install\""), "{guide_html}");
     assert!(guide_html.contains("howto"), "labels shown");
     assert!(guide_html.contains("<table class=\"properties\"><tr><th>Status</th><td>Draft</td></tr>"), "properties shown: {guide_html}");
+    assert!(guide_html.contains(&format!("_attachments/{notes}/field%20notes.txt\">field notes.txt</a>")), "a file property links to the file: {guide_html}");
     assert!(guide_html.contains("<a href=\"https://example.com/spec\">"), "{guide_html}");
     let depth = setup_file.matches('/').count();
     let setup_html = entry(&mut z, &setup_file);
@@ -199,7 +204,7 @@ async fn export_and_restore_a_space() {
     assert!(text.contains("Setup-%20step%201-2.md#install"), "{text}");
     assert!(
         text.contains(
-            "properties: {\"Status\": \"Draft\", \"Effort\": 3, \"Due\": \"2026-12-01\", \"Reviewer\": \"Owner\", \"Next\": \"Setup: step 1/2\", \"Spec\": \"https://example.com/spec\", \"Team\": [\"Ann\",\"Ben\"], \"Pair\": [\"mia\",\"Owner\"]}\n"
+            "properties: {\"Status\": \"Draft\", \"Effort\": 3, \"Due\": \"2026-12-01\", \"Reviewer\": \"Owner\", \"Next\": \"Setup: step 1/2\", \"Spec\": \"https://example.com/spec\", \"Team\": [\"Ann\",\"Ben\"], \"Pair\": [\"mia\",\"Owner\"], \"Files\": [\"field notes.txt\"]}\n"
         ),
         "{text}"
     );
@@ -227,6 +232,7 @@ async fn export_and_restore_a_space() {
         ("Spec", "url"),
         ("Team", "multiselect"),
         ("Pair", "multiselect"),
+        ("Files", "multiselect"),
     ];
     assert_eq!(types, want.map(|(k, t)| (k.to_string(), t.to_string())), "properties come back from front matter (types inferred)");
     let (_, s) = app.get(&owner, &format!("/pages/{md_setup}")).await;
@@ -254,7 +260,7 @@ async fn export_and_restore_a_space() {
     let body: Value = r.json().await.unwrap();
     let done = wait_job(&app, &owner, body["jobId"].as_str().unwrap()).await;
     assert_eq!(done["result"]["pages"], 4);
-    assert_eq!(done["result"]["attachments"], 1);
+    assert_eq!(done["result"]["attachments"], 2);
     assert_eq!(done["result"]["comments"], 1);
 
     let (_, tree) = app.get(&owner, "/spaces/DOC2/tree").await;
@@ -273,6 +279,10 @@ async fn export_and_restore_a_space() {
     assert_eq!((&team["type"], &team["value"]), (&json!("multiselect"), &json!(["Ann", "Ben"])));
     let pair = g["properties"].as_array().unwrap().iter().find(|p| p["key"] == "Pair").unwrap();
     assert_eq!((&pair["type"], &pair["value"]), (&json!("user"), &json!([member_id, owner_id])), "several persons, in their order");
+    let files = g["properties"].as_array().unwrap().iter().find(|p| p["key"] == "Files").unwrap();
+    assert_eq!((&files["type"], &files["files"][0]["filename"]), (&json!("file"), &json!("field notes.txt")));
+    let (_, own) = app.get(&owner, &format!("/pages/{r_guide}/attachments")).await;
+    assert_eq!(files["value"], json!([own[0]["id"]]), "the restored page has its own file: {own}");
     let (_, found) = app.get(&owner, "/reports/properties?spaces=DOC2&where=Team%20%3D%20ben").await;
     assert_eq!(found["rows"][0]["page"]["title"], "Guide", "restored labels are found: {found}");
     let (_, labels) = app.get(&owner, &format!("/pages/{r_guide}/labels")).await;
