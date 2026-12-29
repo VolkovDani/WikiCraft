@@ -95,7 +95,7 @@ message as the user will see it.** Apply this rule to human and machine translat
    regex operators and units. For example, keep the leading `^` in `^Appendix` when translating
    the example heading. Check that file sizes still mean megabytes (`МБ` in Russian).
 
-Before submitting, run the workflow below and `npm run build` from `web`. Compare the full
+Before submitting, run the workflow above and `npm run build` from `web`. Compare the full
 placeholder list in each translation with its key. The current checker can pass a message
 that retains only one of several placeholders. Preview the affected screens, e-mails or
 exports in the target language. Exercise each plural category and relevant edge cases
