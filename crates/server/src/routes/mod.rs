@@ -168,7 +168,7 @@ pub fn router(state: AppState) -> Router {
         // attachments
         .route("/pages/{id}/attachments", get(attachments::list).post(attachments::upload).layer(DefaultBodyLimit::max(max_upload)))
         .route("/pages/{id}/comment-images", post(attachments::upload_comment_image).layer(DefaultBodyLimit::max(max_upload)))
-        .route("/attachments/{id}", delete(attachments::delete))
+        .route("/attachments/{id}", delete(attachments::delete).patch(attachments::rename))
         .route("/attachments/{id}/content", get(attachments::download))
         .route("/attachments/{id}/versions", get(attachments::versions))
         .route("/attachments/{id}/versions/{version}/content", get(attachments::download_version))

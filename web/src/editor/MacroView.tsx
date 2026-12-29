@@ -10,7 +10,8 @@ import { ArrowLeft, ArrowUpDown, CalendarRange, Check, CheckSquare, ChevronRight
 import TemplatePicker from '../components/TemplatePicker'
 import { useToast } from '../ui'
 import { api, formatBytes, formatDate, formatDateOnly, type Attachment, type Page, type PageProperty, type PropertyData, type PropertyType } from '../api'
-import { CellEditor, PropertyValue, setProperty } from '../components/PageProperties'
+import { FileMenu, fileUrl } from '../components/FileMenu'
+import { CellEditor, PropertyValue, removeFile, setProperty } from '../components/PageProperties'
 import { PropertyOptions } from '../components/PropertyOptions'
 import { autoColor, chosenColor, COLOR_NAMES, LABEL_COLORS } from '../labelColors'
 import { Popover } from '../components/Popover'
@@ -170,7 +171,8 @@ function ReportValue({ row, col, list, short, colors }: { row: ReportRow; col: s
   const prop = find(row.values, col)
   const text = find(row.properties, col) ?? ''
   const colorOf = (value: string) => colors(col, value) ?? chosenColor(prop?.colors, value)
-  if (text && (prop?.type === 'user' || prop?.type === 'file')) return <PropertyValue prop={prop} />
+  if (text && prop?.type === 'file') return <PropertyValue prop={prop} fileMenu={row.canEdit && !short ? (f) => <FileMenu file={f} page={row.page.id} mayRename={row.page.kind !== 'whiteboard'} onRemove={() => removeFile(row.page.id, prop.key, f.id)} /> : undefined} />
+  if (text && prop?.type === 'user') return <PropertyValue prop={prop} />
   if (text && prop?.type === 'select') return <BoardTag text={text} color={colorOf(text)} />
   if (text && (list || (short && (!prop || prop.type === 'text') && parts(text).every((p) => p.length <= 32)))) return <>{parts(text).map((p, i) => <BoardTag key={i} text={p} color={colorOf(p)} />)}</>
   return prop && prop.value !== null ? <PropertyValue prop={prop} /> : <>{text}</>
@@ -1184,9 +1186,9 @@ function AttachmentsList({ params, pageId }: { params: Params; pageId: string })
           {rows.map((a) => (
             <li key={a.id}>
               <Paperclip size={14} className="faint" />
-              <a href={`/api/attachments/${a.id}/content`} target="_blank" rel="noopener noreferrer">{a.filename}</a>
+              <a href={fileUrl(a)} target="_blank" rel="noopener noreferrer">{a.filename}</a>
               <span className="faint small">{formatBytes(a.size)} · {formatDate(a.createdAt)}{a.createdByName ? ` · ${a.createdByName}` : ''}</span>
-              <a className="icon-btn" title={tr('Download')} href={`/api/attachments/${a.id}/content`} download={a.filename}><Download size={14} /></a>
+              <a className="icon-btn" title={tr('Download')} href={fileUrl(a)} download={a.filename}><Download size={14} /></a>
             </li>
           ))}
         </ul>

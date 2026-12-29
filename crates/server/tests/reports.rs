@@ -765,6 +765,27 @@ async fn file_properties() {
         assert_eq!(rows.as_array().unwrap().len(), want, "{name}: {r}");
     }
 
+    // renaming a file: the property, filters and the download follow
+    let file_url = format!("/attachments/{photo}");
+    let (reader, _) = app.user(&owner, "rita@acme.test", "guest").await;
+    assert!(app.patch(&reader, &file_url, json!({"filename": "x.png"})).await.0 >= 403, "not for others");
+    assert_eq!(app.patch(&owner, &file_url, json!({"filename": " "})).await.0, 400);
+    assert_eq!(app.patch(&owner, &file_url, json!({"filename": "Plan, final.pdf"})).await.0, 409);
+    assert_eq!(app.patch(&owner, &format!("/attachments/{}", ids["Apollo"]), json!({"filename": "x.png"})).await.0, 404);
+    let (st, r) = app.patch(&owner, &file_url, json!({"filename": "../front view.png"})).await;
+    assert_eq!((st, &r["filename"]), (200, &json!("front view.png")));
+    let (_, r) = app.get(&owner, &path(&ids["Apollo"])).await;
+    assert_eq!(r["properties"][0]["files"][0]["filename"], "front view.png");
+    let (_, r) = app.get(&owner, "/reports/properties?spaces=PRJ&where=Papers%20%3D%20front%20view.png").await;
+    assert_eq!(r["rows"].as_array().unwrap().len(), 1, "{r}");
+    let got = owner.get(app.url(&format!("{file_url}/content"))).send().await.unwrap();
+    assert!(got.headers()["content-disposition"].to_str().unwrap().contains("front%20view.png"));
+    let (_, board) = app.post(&owner, "/pages", json!({"spaceKey": "PRJ", "title": "Board", "kind": "whiteboard"})).await;
+    let form = reqwest::multipart::Form::new().part("file", reqwest::multipart::Part::bytes(b"x".to_vec()).file_name("shape.txt"));
+    let rows: Value =
+        owner.post(app.url(&format!("/pages/{}/attachments", board["id"].as_str().unwrap()))).multipart(form).send().await.unwrap().json().await.unwrap();
+    assert_eq!(app.patch(&owner, &format!("/attachments/{}", rows[0]["id"].as_str().unwrap()), json!({"filename": "y.txt"})).await.0, 400);
+
     // copies: with attachments they have their own, without them none
     for with in [true, false] {
         let (st, copy) = app.post(&owner, &format!("/pages/{}/copy", ids["Apollo"]), json!({"includeAttachments": with})).await;

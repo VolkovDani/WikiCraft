@@ -1,10 +1,11 @@
 import { t } from '../i18n'
 import { useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Paperclip, Upload, Trash2, X, FileText, Image as ImageIcon, History, RotateCcw, Tag } from 'lucide-react'
+import { Paperclip, Upload, Trash2, X, FileText, Pencil, Image as ImageIcon, History, RotateCcw, Tag } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { api, can, formatBytes, formatDate, type Attachment, type Page } from '../api'
 import { useToast } from '../ui'
+import { fileUrl, refreshFiles, renameFile } from './FileMenu'
 
 export default function AttachmentsPanel({ page, onClose }: { page: Page; onClose: () => void }) {
   const qc = useQueryClient()
@@ -49,7 +50,7 @@ export default function AttachmentsPanel({ page, onClose }: { page: Page; onClos
         <div key={a.id} className="comment row" style={{ gap: 10 }}>
           {a.mediaType.startsWith('image/') ? <ImageIcon size={18} className="faint" /> : <FileText size={18} className="faint" />}
           <div style={{ flex: 1, minWidth: 0 }}>
-            <a href={`/api/attachments/${a.id}/content`} target="_blank" rel="noreferrer" style={{ fontWeight: 500, wordBreak: 'break-all' }}>
+            <a href={fileUrl(a)} target="_blank" rel="noreferrer" style={{ fontWeight: 500, wordBreak: 'break-all' }}>
               {a.filename}
             </a>
             <div className="faint small">
@@ -66,6 +67,22 @@ export default function AttachmentsPanel({ page, onClose }: { page: Page; onClos
             <FileLabels attachment={a} canEdit={page.access.edit} onSaved={() => qc.invalidateQueries({ queryKey: ['attachments', page.id] })} />
             {history === a.id && <VersionList attachmentId={a.id} current={a.version} canEdit={page.access.edit} onRestored={() => qc.invalidateQueries({ queryKey: ['attachments', page.id] })} />}
           </div>
+          {page.access.edit && page.kind !== 'whiteboard' && (
+            <button
+              className="icon-btn"
+              title={t('Rename')}
+              aria-label={t('Rename {name}', { name: a.filename })}
+              onClick={async () => {
+                try {
+                  if (await renameFile(a)) await refreshFiles(qc, page.id)
+                } catch (e) {
+                  toast(e instanceof Error ? e.message : t('error'))
+                }
+              }}
+            >
+              <Pencil size={14} />
+            </button>
+          )}
           {page.access.edit && (can(page.access, 'attachment.delete') || can(page.access, 'delete.own')) && (
             <button
               className="icon-btn"

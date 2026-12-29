@@ -149,6 +149,7 @@ offer the values used before. A multi-select holds several values: Enter or a co
 you typed. A person property takes one person or several: search for a name and click it, or press
 Enter for the first one found. A files property holds one file or several: upload them there, drop them
 on it, or pick from the files already attached to the page. They are attachments of the page like any other.
+The **⋮** beside a file opens or renames it, takes it out of the property, or deletes it from the page.
 Click a value to change it right there: `Enter` or a click elsewhere saves, `Esc` leaves it as it was. Where
 the value is a link, use the pencil beside it. Click a property's name to rename it, change its type or remove it.
 

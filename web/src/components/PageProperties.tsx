@@ -1,11 +1,12 @@
 import { t as tr } from '../i18n'
-import { useEffect, useMemo, useRef, useState, type ComponentType } from 'react'
+import { useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { Link } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlignLeft, Calendar, CircleDot, FileText, Hash, Image as ImageIcon, Link2, Paperclip, Pencil, Plus, Tags, Trash2, Upload, User, X } from 'lucide-react'
-import { api, formatDateOnly, type Attachment, type Page, type PageProperty, type PropertyData, type PropertyFile, type PropertyType, type SearchHit } from '../api'
+import { api, can, formatDateOnly, type Attachment, type Page, type PageProperty, type PropertyData, type PropertyFile, type PropertyType, type SearchHit } from '../api'
 import { Avatar, useToast } from '../ui'
+import { FileMenu, fileUrl } from './FileMenu'
 import { autoColor, chosenColor } from '../labelColors'
 import { Popover } from './Popover'
 import { PropertyOptions } from './PropertyOptions'
@@ -76,8 +77,8 @@ function shortUrl(u: string) {
   }
 }
 
-/** A property's value, read-only. */
-export function PropertyValue({ prop }: { prop: Pick<PageProperty, 'type' | 'value' | 'label' | 'people' | 'files' | 'colors'> }) {
+/** A property's value, read-only. `fileMenu` gives what is beside each file. */
+export function PropertyValue({ prop, fileMenu }: { prop: Pick<PageProperty, 'type' | 'value' | 'label' | 'people' | 'files' | 'colors'>; fileMenu?: (file: PropertyFile) => ReactNode }) {
   const v = prop.value
   const colorOf = colorsOf(prop.colors)
   if (v === null || v === undefined || v === '') return <span className="faint">{tr('Empty')}</span>
@@ -107,7 +108,10 @@ export function PropertyValue({ prop }: { prop: Pick<PageProperty, 'type' | 'val
       return (
         <span className="prop-people">
           {prop.files?.map((f) => (
-            <a key={f.id} href={`/api/attachments/${f.id}/content`} target="_blank" rel="noopener noreferrer" className="prop-file"><FileIcon file={f} /> {f.filename}</a>
+            <span key={f.id} className="prop-file">
+              <a href={fileUrl(f)} target="_blank" rel="noopener noreferrer" className="prop-file"><FileIcon file={f} /> {f.filename}</a>
+              {fileMenu?.(f)}
+            </span>
           ))}
         </span>
       )
@@ -157,6 +161,13 @@ const same = (a: string, b?: string | null) => a.toLowerCase() === b?.toLowerCas
 /** Sets one property of a page; its others stay as they are. */
 export const setProperty = (id: string, key: string, type: PropertyType, value: PropertyData) => changeProperties(id, (now) =>
   now.some((p) => same(p.key, key)) ? now.map((p) => (same(p.key, key) ? { ...p, value } : p)) : [...now, { key, type, value }])
+
+/** Takes a file out of a property; it stays attached to the page. */
+export const removeFile = (id: string, key: string, file: string) => changeProperties(id, (now) => now.map((p) => {
+  if (!same(p.key, key) || !Array.isArray(p.value)) return p
+  const left = p.value.filter((f) => f !== file)
+  return { ...p, value: left.length ? left : null }
+}))
 
 /** In place of a property's name: one that is being added. */
 const NEW = ''
@@ -273,7 +284,7 @@ export function PageProperties({ page, canEdit, adding, onAddingDone }: { page: 
                 if (!(e.target as Element).closest('a, button') && window.getSelection()?.isCollapsed !== false) change(pr, e.currentTarget)
               } : undefined}
             >
-              {canEdit && (pr.value === null || pr.value === '') ? <span className="faint">{tr('Add a value')}</span> : <PropertyValue prop={pr} />}
+              {canEdit && (pr.value === null || pr.value === '') ? <span className="faint">{tr('Add a value')}</span> : <PropertyValue prop={pr} fileMenu={canEdit ? (f) => <FileMenu file={f} page={page.id} mayRename={page.kind !== 'whiteboard'} mayDelete={can(page.access, 'attachment.delete') || can(page.access, 'delete.own')} onRemove={() => removeFile(page.id, pr.key, f.id)} /> : undefined} />}
               {canEdit && <button className="cell-edit" title={tr('Change')} aria-label={tr('Change {property}', { property: pr.key })} onClick={(e) => change(pr, e.currentTarget.parentElement!)}><Pencil size={13} aria-hidden="true" /></button>}
             </div>
           </div>
