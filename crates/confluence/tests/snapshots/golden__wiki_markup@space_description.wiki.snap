@@ -414,7 +414,7 @@ class A {}
 
 ---
 
-~~strike~~ under sup sub `mono`
+~~strike~~ <u>under</u> <sup>sup</sup> <sub>sub</sub> `mono`
 
 ## html
 <h1 id="engineering-space">Engineering space</h1>

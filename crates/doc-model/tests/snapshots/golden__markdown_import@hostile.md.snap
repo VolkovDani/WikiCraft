@@ -41,14 +41,13 @@ input_file: crates/doc-model/tests/golden/hostile.md
       ]
     },
     {
-      "type": "codeBlock",
-      "attrs": {
-        "language": "html"
-      },
+      "type": "paragraph",
       "content": [
         {
-          "type": "text",
-          "text": "<img src=x onerror=alert(1)>"
+          "type": "image",
+          "attrs": {
+            "src": "x"
+          }
         }
       ]
     },
@@ -57,23 +56,13 @@ input_file: crates/doc-model/tests/golden/hostile.md
       "content": [
         {
           "type": "text",
-          "text": "<a href=\"https://ok.example\" onclick=\"steal()\">",
+          "text": "html link",
           "marks": [
             {
-              "type": "code"
-            }
-          ]
-        },
-        {
-          "type": "text",
-          "text": "html link"
-        },
-        {
-          "type": "text",
-          "text": "</a>",
-          "marks": [
-            {
-              "type": "code"
+              "type": "link",
+              "attrs": {
+                "href": "https://ok.example"
+              }
             }
           ]
         }
@@ -99,23 +88,10 @@ input_file: crates/doc-model/tests/golden/hostile.md
         },
         {
           "type": "text",
-          "text": "<b>",
+          "text": "inline html",
           "marks": [
             {
-              "type": "code"
-            }
-          ]
-        },
-        {
-          "type": "text",
-          "text": "inline html"
-        },
-        {
-          "type": "text",
-          "text": "</b>",
-          "marks": [
-            {
-              "type": "code"
+              "type": "bold"
             }
           ]
         },
@@ -137,15 +113,13 @@ js and data links.
 <script>alert('x')</script>
 ```
 
-```html
-<img src=x onerror=alert(1)>
-```
+![](x)
 
-`<a href="https://ok.example" onclick="steal()">`html link`</a>`
+[html link](https://ok.example)
 
 ![bad]()
 
-Text with `<b>`inline html`</b>` and an entity © and a literal \*star\*.
+Text with **inline html** and an entity © and a literal \*star\*.
 
 ## html
 <h1 id="inputs-that-must-stay-inert">Inputs that must stay inert</h1>
@@ -153,13 +127,13 @@ Text with `<b>`inline html`</b>` and an entity © and a literal \*star\*.
 <pre>
 <code class="language-html">&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;</code>
 </pre>
-<pre>
-<code class="language-html">&lt;img src=x onerror=alert(1)&gt;</code>
-</pre>
 <p>
-<code>&lt;a href=&quot;https://ok.example&quot; onclick=&quot;steal()&quot;&gt;</code>html link<code>&lt;/a&gt;</code>
+<img src="x" alt="" loading="lazy">
+</p>
+<p>
+<a href="https://ok.example" rel="noopener noreferrer">html link</a>
 </p>
 <p>
 <img src="" alt="bad" loading="lazy">
 </p>
-<p>Text with <code>&lt;b&gt;</code>inline html<code>&lt;/b&gt;</code> and an entity © and a literal *star*.</p>
+<p>Text with <strong>inline html</strong> and an entity © and a literal *star*.</p>

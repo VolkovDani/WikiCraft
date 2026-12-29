@@ -446,7 +446,7 @@ input_file: crates/confluence/tests/golden/basics.xml
 
 This page describes **how** we ship. _Read it_ before your first release — it’s short.
 
-Formatting: underline, ~~strike~~, `inline code`, H2O, x2, red text and ==highlighted==.
+Formatting: <u>underline</u>, ~~strike~~, `inline code`, H<sub>2</sub>O, x<sup>2</sup>, red text and ==highlighted==.
 
 Line one\
 line two with a non-breaking space.

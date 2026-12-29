@@ -2,7 +2,8 @@
 //!
 //! * Import: GFM (tables, task lists, strikethrough, autolinks), GitHub alerts (`> [!NOTE]`),
 //!   `$math$`, Obsidian `[[wikilinks]]` (as `wikilink:` hrefs for the importer to resolve),
-//!   front matter (returned separately).
+//!   front matter (returned separately), `[TOC]`, and the inline HTML that Markdown has no
+//!   syntax for (`<u>`, `<sup>`, `<kbd>`, `<img>`, …).
 //! * Export: GFM; nodes without a Markdown equivalent degrade to readable text / HTML comments.
 
 use comrak::nodes::{AlertType, ListType, NodeValue, TableAlignment};
@@ -82,6 +83,7 @@ fn block<'a>(n: Ast<'a>, depth: usize) -> Vec<Node> {
     }
     let value = n.data.borrow().value.clone();
     match value {
+        NodeValue::Paragraph if is_toc(n) => vec![Node::new(nodes::TOC)],
         NodeValue::Paragraph => {
             let inl = inlines(n, &[], 0);
             // `$$ … $$` on lines of their own: a math block, not display math inside a paragraph
@@ -113,31 +115,35 @@ fn block<'a>(n: Ast<'a>, depth: usize) -> Vec<Node> {
             vec![Node::new(nodes::CALLOUT).attr("type", kind).with_content(c)]
         }
         NodeValue::List(l) => {
-            let is_task = l.is_task_list || n.children().any(|c| matches!(c.data.borrow().value, NodeValue::TaskItem(_)));
-            let items: Vec<Node> = n
-                .children()
-                .map(|item| {
-                    let checked = match &item.data.borrow().value {
-                        NodeValue::TaskItem(t) => Some(t.symbol.is_some()),
-                        _ => None,
-                    };
-                    if is_task {
-                        Node::new(nodes::TASK_ITEM).attr("checked", checked.unwrap_or(false)).with_content(blocks(item, depth))
+            let items: Vec<Ast<'a>> = n.children().collect();
+            let mut start = l.start as i64;
+            // Markdown has items with and without a box in one list, the editor does not
+            items
+                .chunk_by(|a, b| task_state(a).is_some() == task_state(b).is_some())
+                .map(|items| {
+                    let first = start;
+                    start += items.len() as i64;
+                    if task_state(&items[0]).is_some() {
+                        Node::new(nodes::TASK_LIST).with_content(items.iter().map(|i| task_item(i, depth)).collect())
                     } else {
-                        Node::new(nodes::LIST_ITEM).with_content(blocks(item, depth))
+                        let list =
+                            if l.list_type == ListType::Ordered { Node::new(nodes::ORDERED_LIST).attr("start", first) } else { Node::new(nodes::BULLET_LIST) };
+                        list.with_content(items.iter().map(|i| Node::new(nodes::LIST_ITEM).with_content(blocks(i, depth))).collect())
                     }
                 })
-                .collect();
-            if is_task {
-                vec![Node::new(nodes::TASK_LIST).with_content(items)]
-            } else if l.list_type == ListType::Ordered {
-                vec![Node::new(nodes::ORDERED_LIST).attr("start", l.start as i64).with_content(items)]
-            } else {
-                vec![Node::new(nodes::BULLET_LIST).with_content(items)]
-            }
+                .collect()
         }
         NodeValue::CodeBlock(cb) => {
-            let lang = cb.info.split_whitespace().next().unwrap_or("").to_string();
+            // the names the editor has for them
+            let mut words = cb.info.split_whitespace();
+            let lang = words.next().unwrap_or("");
+            let lang = match lang.to_lowercase().as_str() {
+                "c++" => "cpp",
+                "c#" => "csharp",
+                "plain" if words.next().is_some_and(|w| w.eq_ignore_ascii_case("text")) => "plaintext",
+                _ => lang,
+            }
+            .to_string();
             let mut lit = cb.literal.clone();
             if lit.ends_with('\n') {
                 lit.pop();
@@ -182,8 +188,14 @@ fn block<'a>(n: Ast<'a>, depth: usize) -> Vec<Node> {
         NodeValue::HtmlBlock(h) => {
             // keep raw HTML visible as code so nothing is silently lost
             let lit = h.literal.trim_end().to_string();
+            if lit.trim() == TOC_COMMENT {
+                return vec![Node::new(nodes::TOC)];
+            }
             if lit.starts_with("<!--") {
                 return vec![];
+            }
+            if let Some(images) = html_images(&lit) {
+                return vec![Node::paragraph(images)];
             }
             vec![Node::new(nodes::CODE_BLOCK).attr("language", "html").with_content(text_or_empty(lit))]
         }
@@ -196,6 +208,37 @@ fn block<'a>(n: Ast<'a>, depth: usize) -> Vec<Node> {
             if inl.is_empty() { blocks(n, depth) } else { vec![Node::paragraph(inl)] }
         }
     }
+}
+
+/// What the export writes for a table of contents.
+const TOC_COMMENT: &str = "<!-- table of contents -->";
+
+/// A line of its own with `[TOC]`, or `[[_TOC_]]` as GitLab has it.
+fn is_toc<'a>(n: Ast<'a>) -> bool {
+    // `\\[TOC\\]` has the same text, but is longer
+    let place = n.data.borrow().sourcepos;
+    let as_written = place.start.line == place.end.line && place.end.column + 1 - place.start.column.min(place.end.column) == "[toc]".len();
+    let mut text = String::new();
+    for c in n.children() {
+        match &c.data.borrow().value {
+            NodeValue::Text(t) if as_written && text.len() + t.len() <= 5 => text.push_str(t),
+            NodeValue::WikiLink(w) if w.url == "_TOC_" && n.children().count() == 1 => return true,
+            _ => return false,
+        }
+    }
+    text.eq_ignore_ascii_case("[toc]")
+}
+
+/// Whether the box of a list item is checked; `None` for an item without one.
+fn task_state<'a>(item: &Ast<'a>) -> Option<bool> {
+    match &item.data.borrow().value {
+        NodeValue::TaskItem(t) => Some(t.symbol.is_some()),
+        _ => None,
+    }
+}
+
+fn task_item<'a>(item: &Ast<'a>, depth: usize) -> Node {
+    Node::new(nodes::TASK_ITEM).attr("checked", task_state(item).unwrap_or(false)).with_content(blocks(item, depth))
 }
 
 fn text_or_empty(s: String) -> Vec<Node> {
@@ -386,11 +429,152 @@ fn inlines<'a>(n: Ast<'a>, active: &[Mark], depth: usize) -> Vec<Node> {
         }
         return out;
     }
-    for c in n.children() {
-        inline(c, active, &mut out, depth + 1);
+    let children: Vec<Ast<'a>> = n.children().collect();
+    // the open tags by name, each with the mark for what is in it
+    let mut open: Vec<(String, Vec<Option<Mark>>)> = Vec::new();
+    for (c, tag) in children.iter().zip(paired_tags(&children)) {
+        match tag {
+            Some(Tag { name, closes: false, mark }) => match open.iter_mut().find(|(n, _)| *n == name) {
+                Some((_, marks)) => marks.push(mark),
+                None => open.push((name, vec![mark])),
+            },
+            Some(Tag { name, closes: true, .. }) => {
+                if let Some((_, marks)) = open.iter_mut().find(|(n, _)| *n == name) {
+                    marks.pop();
+                }
+                open.retain(|(_, marks)| !marks.is_empty());
+            }
+            None if open.is_empty() => inline(c, active, &mut out, depth + 1),
+            None => {
+                let marks = open.iter().filter_map(|(_, marks)| marks.last()?.clone());
+                let active = marks.fold(active.to_vec(), |active, m| with_mark(&active, m));
+                inline(c, &active, &mut out, depth + 1);
+            }
+        }
     }
     normalize_text(&mut out);
     out
+}
+
+/// An HTML tag for formatting. Those without a mark (`<span>`) only go.
+struct Tag {
+    name: String,
+    closes: bool,
+    mark: Option<Mark>,
+}
+
+fn formatting_tag(html: &str) -> Option<Tag> {
+    let rest = html.strip_prefix('<')?;
+    let (closes, rest) = rest.strip_prefix('/').map_or((false, rest), |r| (true, r));
+    let (name, after) = rest.split_at(rest.find(|c: char| !c.is_ascii_alphanumeric())?);
+    // not `<b-button>`, and no address so long that a copy of it for each word would fill the memory
+    if !after.starts_with(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>')) || html.len() > 10_000 {
+        return None;
+    }
+    let name = name.to_ascii_lowercase();
+    let mark = match name.as_str() {
+        "u" | "ins" => Some(marks::UNDERLINE),
+        "sup" => Some(marks::SUPERSCRIPT),
+        "sub" => Some(marks::SUBSCRIPT),
+        "kbd" | "code" | "samp" => Some(marks::CODE),
+        "mark" => Some(marks::HIGHLIGHT),
+        "b" | "strong" => Some(marks::BOLD),
+        "i" | "em" => Some(marks::ITALIC),
+        "s" | "del" | "strike" => Some(marks::STRIKE),
+        "a" | "span" | "small" | "font" => None,
+        _ => return None,
+    };
+    if html.ends_with("/>") {
+        return None;
+    }
+    let mark = if name == "a" && !closes { attribute(html, "href").map(Mark::link) } else { mark.map(Mark::new) };
+    Some(Tag { name, closes, mark })
+}
+
+/// For each of `children` the formatting tag it is, if its other half is there as well.
+fn paired_tags<'a>(children: &[Ast<'a>]) -> Vec<Option<Tag>> {
+    let mut tags: Vec<Option<Tag>> = children
+        .iter()
+        .map(|c| match &c.data.borrow().value {
+            NodeValue::HtmlInline(h) => formatting_tag(h),
+            _ => None,
+        })
+        .collect();
+    let mut open: std::collections::HashMap<String, Vec<usize>> = Default::default();
+    let mut paired = vec![false; tags.len()];
+    for (i, tag) in tags.iter().enumerate() {
+        match tag {
+            Some(t) if t.closes => {
+                if let Some(start) = open.get_mut(&t.name).and_then(Vec::pop) {
+                    (paired[start], paired[i]) = (true, true);
+                }
+            }
+            Some(t) => open.entry(t.name.clone()).or_default().push(i),
+            None => {}
+        }
+    }
+    for (tag, paired) in tags.iter_mut().zip(paired) {
+        tag.take_if(|_| !paired);
+    }
+    tags
+}
+
+/// The value of an attribute in an HTML tag.
+fn attribute(tag: &str, name: &str) -> Option<String> {
+    let mut rest = tag.trim_start_matches('<').trim_start_matches(|c: char| c.is_ascii_alphanumeric());
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '/');
+        let end = rest.find(|c: char| c.is_ascii_whitespace() || matches!(c, '=' | '/' | '>')).unwrap_or(rest.len());
+        let key = &rest[..end];
+        rest = rest[end..].trim_start();
+        let mut value = "";
+        if let Some(r) = rest.strip_prefix('=') {
+            let r = r.trim_start();
+            (value, rest) = match r.chars().next().filter(|q| matches!(q, '"' | '\'')) {
+                Some(quote) => r[1..].split_once(quote)?,
+                None => r.split_at(r.find(|c: char| c.is_ascii_whitespace() || c == '>').unwrap_or(r.len())),
+            };
+        } else if key.is_empty() {
+            return None;
+        }
+        if key.eq_ignore_ascii_case(name) {
+            return Some(html_unescape(value));
+        }
+    }
+}
+
+/// `<img src="…">` as a picture; `None` for another tag, or without a source.
+fn html_image(tag: &str) -> Option<Node> {
+    let rest = tag.get(..4).filter(|t| t.eq_ignore_ascii_case("<img")).map(|_| &tag[4..])?;
+    rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '/').then_some(())?;
+    let text = |name: &str| attribute(tag, name).filter(|v| !v.trim().is_empty());
+    let or_null = |v: Option<String>| v.map_or(serde_json::Value::Null, Into::into);
+    let src = text("src").filter(|src| crate::html::safe_url(src.trim()).is_some())?;
+    let image = Node::new(nodes::IMAGE).attr("src", src.trim()).attr("alt", or_null(text("alt"))).attr("title", or_null(text("title")));
+    Some(match text("width").and_then(|w| w.trim().trim_end_matches("px").parse::<u16>().ok()).filter(|w| *w > 0) {
+        Some(width) => image.attr("width", width as i64),
+        None => image,
+    })
+}
+
+/// The pictures of an HTML block that has nothing else.
+fn html_images(html: &str) -> Option<Vec<Node>> {
+    let mut images = Vec::new();
+    let mut rest = html.trim();
+    while !rest.is_empty() {
+        let mut quote = None;
+        let end = rest.find(|c: char| {
+            match quote {
+                Some(q) if c == q => quote = None,
+                None if matches!(c, '"' | '\'') => quote = Some(c),
+                _ => {}
+            }
+            quote.is_none() && c == '>'
+        })?;
+        images.push(html_image(&rest[..=end])?);
+        rest = rest[end + 1..].trim_start();
+    }
+    (!images.is_empty()).then_some(images)
 }
 
 fn with_mark(active: &[Mark], m: Mark) -> Vec<Mark> {
@@ -448,6 +632,8 @@ fn inline<'a>(n: Ast<'a>, active: &[Mark], out: &mut Vec<Node>, depth: usize) {
             let lower = h.to_ascii_lowercase();
             if lower.starts_with("<br") {
                 out.push(Node::new(nodes::HARD_BREAK));
+            } else if let Some(image) = html_image(&h) {
+                out.push(image);
             } else if !lower.starts_with("<!--") {
                 out.push(Node::text_marked(h, with_mark(active, Mark::new(marks::CODE))));
             }
@@ -610,7 +796,7 @@ impl MdWriter {
                     self.line(prefix, &format!("![{alt}]({src})"));
                 }
             }
-            nodes::TOC => self.line(prefix, "<!-- table of contents -->"),
+            nodes::TOC => self.line(prefix, TOC_COMMENT),
             nodes::CHILD_PAGES => self.line(prefix, "<!-- child pages -->"),
             nodes::INCLUDE if !n.content.is_empty() => self.blocks(&n.content, prefix),
             nodes::INCLUDE => {
@@ -787,6 +973,16 @@ fn md_url(u: &str) -> String {
     o
 }
 
+/// Puts `text` between two of `marker`; blanks at its ends stay outside, where Markdown wants them.
+fn around(text: &str, marker: &str) -> String {
+    let inner = text.trim();
+    if inner.is_empty() {
+        return text.to_string();
+    }
+    let start = text.len() - text.trim_start().len();
+    format!("{}{marker}{inner}{marker}{}", &text[..start], &text[start + inner.len()..])
+}
+
 fn inline_md(content: &[Node]) -> String {
     let mut s = String::new();
     // a hard break at the start or end of a paragraph has no Markdown form (`\` there is a
@@ -806,10 +1002,13 @@ fn inline_md(content: &[Node]) -> String {
                 };
                 for m in n.marks.iter().rev() {
                     body = match m.kind.as_str() {
-                        marks::BOLD => format!("**{body}**"),
-                        marks::ITALIC => format!("_{body}_"),
-                        marks::STRIKE => format!("~~{body}~~"),
-                        marks::HIGHLIGHT => format!("=={body}=="),
+                        marks::BOLD => around(&body, "**"),
+                        marks::ITALIC => around(&body, "_"),
+                        marks::STRIKE => around(&body, "~~"),
+                        marks::HIGHLIGHT => around(&body, "=="),
+                        marks::UNDERLINE => format!("<u>{body}</u>"),
+                        marks::SUPERSCRIPT => format!("<sup>{body}</sup>"),
+                        marks::SUBSCRIPT => format!("<sub>{body}</sub>"),
                         marks::LINK => format!("[{}]({})", body, md_url(m.attr_str("href").unwrap_or(""))),
                         _ => body,
                     };
@@ -937,6 +1136,141 @@ mod tests {
         assert_eq!(pm_to_markdown(&doc), "a\n");
         let doc = Node::doc(vec![Node::paragraph(vec![Node::new(nodes::HARD_BREAK), Node::text(" a "), Node::new(nodes::HARD_BREAK), Node::text(" ")])]);
         assert_eq!(pm_to_markdown(&doc), "a\n");
+    }
+
+    #[test]
+    fn inline_html_becomes_formatting() {
+        let line = |md: &str| {
+            let doc = markdown_to_pm(md).doc;
+            assert_eq!(doc.content.len(), 1, "{md}: {}", doc.to_json());
+            let node =
+                |n: &Node| format!("{}[{}]", n.text.as_deref().unwrap_or(&n.kind), n.marks.iter().map(|m| m.kind.as_str()).collect::<Vec<_>>().join(" "));
+            doc.content[0].content.iter().map(node).collect::<Vec<_>>().join("")
+        };
+        assert_eq!(line("a <u>b **c**</u> d"), "a []b [underline]c[bold underline] d[]");
+        assert_eq!(line("x<sup>2</sup> H<SUB>2</SUB>O"), "x[]2[superscript] H[]2[subscript]O[]");
+        assert_eq!(line("<kbd>Ctrl</kbd> <mark>m</mark> <del>d</del> <b>b</b> <em>e</em>"), "Ctrl[code] []m[highlight] []d[strike] []b[bold] []e[italic]");
+        assert_eq!(line("<span style=\"color:red\">red</span> text"), "red text[]");
+        assert_eq!(line("<u>a <u>b</u> c</u> d"), "a b c[underline] d[]");
+        assert_eq!(line("<b>a <i>b</b> c</i>"), "a [bold]b[bold italic] c[italic]");
+        // what has no other half, and what we don't know, stays visible
+        assert_eq!(line("a <u>b"), "a []<u>[code]b[]");
+        assert_eq!(line("a </u>b"), "a []</u>[code]b[]");
+        assert_eq!(line("a <blink>b</blink>"), "a []<blink>[code]b[]</blink>[code]");
+        // only within one element
+        assert_eq!(line("a <u>b *c</u> d*"), "a []<u>[code]b []c[italic]</u>[italic code] d[italic]");
+    }
+
+    #[test]
+    fn html_links_and_pictures() {
+        let doc =
+            markdown_to_pm("See <a class=\"x\" href='b.md?a=1&amp;b=2'>this</a> <a name=\"top\"></a><img alt=\"A > B\" src=\"img/a.png\" width=\"100\"> end")
+                .doc;
+        let line = &doc.content[0].content;
+        assert_eq!(line[1].marks[0].attr_str("href"), Some("b.md?a=1&b=2"), "{}", doc.to_json());
+        let image = line.iter().find(|n| n.kind == nodes::IMAGE).unwrap();
+        assert_eq!((image.attr_str("src"), image.attr_str("alt")), (Some("img/a.png"), Some("A > B")));
+        assert!(!doc.to_json().to_string().contains("<a"), "{}", doc.to_json());
+        // on lines of their own
+        let doc = markdown_to_pm("Before\n\n<img src=\"a.png\">\n<IMG SRC=b.png />\n\nAfter").doc;
+        let images: Vec<_> = doc.content[1].content.iter().filter_map(|n| n.attr_str("src")).collect();
+        assert_eq!((doc.content.len(), images), (3, vec!["a.png", "b.png"]), "{}", doc.to_json());
+        // without a source, or with something beside it: stays visible
+        for md in ["<img alt=\"x\">", "<img src=\"a.png\">\n<video>"] {
+            assert_eq!(markdown_to_pm(md).doc.content[0].kind, nodes::CODE_BLOCK, "{md}");
+        }
+        let doc = markdown_to_pm("<a href=\"javascript:alert(1)\">x</a>").doc;
+        assert!(!doc.to_json().to_string().contains("javascript"), "{}", doc.to_json());
+    }
+
+    #[test]
+    fn a_line_for_the_table_of_contents() {
+        for md in ["[TOC]", "[toc]", "[[_TOC_]]"] {
+            assert_eq!(markdown_to_pm(&format!("{md}\n\n# A")).doc.content[0].kind, nodes::TOC, "{md}");
+        }
+        for md in ["\\[TOC\\]", "See [TOC]", "[[toc]]", "`[TOC]`"] {
+            assert_eq!(markdown_to_pm(md).doc.content[0].kind, nodes::PARAGRAPH, "{md}");
+        }
+    }
+
+    #[test]
+    fn lists_with_and_without_boxes() {
+        let lists = |md: &str| -> Vec<(String, usize)> { markdown_to_pm(md).doc.content.iter().map(|n| (n.kind.clone(), n.content.len())).collect() };
+        let is = |v: &[(&str, usize)]| v.iter().map(|(k, n)| (k.to_string(), *n)).collect::<Vec<_>>();
+        assert_eq!(lists("- a\n- [ ] b\n- [x] c\n- d"), is(&[(nodes::BULLET_LIST, 1), (nodes::TASK_LIST, 2), (nodes::BULLET_LIST, 1)]));
+        // a box without text is one, too
+        let doc = markdown_to_pm("- [ ] a\n- [ ]\n- [x]\n- [ ] b").doc;
+        assert_eq!((doc.content.len(), doc.content[0].content.len()), (1, 4), "{}", doc.to_json());
+        assert_eq!(doc.content[0].content[2].attr_bool("checked"), Some(true));
+        assert_eq!(crate::text::plain_text(&doc.content[0].content[1]).trim(), "");
+        // numbers go on
+        let doc = markdown_to_pm("1. a\n2. [ ] b\n3. c").doc;
+        assert_eq!(doc.content[2].attr_i64("start"), Some(3), "{}", doc.to_json());
+    }
+
+    #[test]
+    fn html_that_only_looks_like_formatting_stays() {
+        for md in ["<b-button>Save</b-button>", "<img src=\"data:image/png;base64,AAAA\">", "- [ ] [x]", "- [x] [ ]"] {
+            let doc = markdown_to_pm(md).doc;
+            let text = crate::text::plain_text(&doc);
+            let kept = md.trim_start_matches("- [ ] ").trim_start_matches("- [x] ");
+            assert!(text.contains(kept), "{md}: {}", doc.to_json());
+        }
+    }
+
+    #[test]
+    fn inline_html_in_all_places() {
+        let marked = |md: &str| {
+            let mut found = Vec::new();
+            markdown_to_pm(md).doc.walk(&mut |n| {
+                if n.marks.iter().any(|m| m.kind == marks::UNDERLINE) {
+                    found.push(n.text.clone().unwrap_or_default());
+                }
+            });
+            found.join("|")
+        };
+        assert_eq!(marked("a <u>b\nc</u> d"), "b c");
+        assert_eq!(marked("# A <u>b</u>"), "b");
+        assert_eq!(marked("| a |\n|---|\n| <u>ığ 漢</u> |"), "ığ 漢");
+        assert_eq!(marked("- [ ] x\n  - <u title='é>'>b</u>"), "b");
+    }
+
+    #[test]
+    fn formatting_is_exported_and_read_again() {
+        for md in ["10<sup>-3</sup> H<sub>2</sub>O <u>x **y**</u>\n", "<!-- table of contents -->\n", "**Note:** text\n"] {
+            let doc = markdown_to_pm(md).doc;
+            assert_eq!(markdown_to_pm(&pm_to_markdown(&doc)).doc, doc, "{md} {}", pm_to_markdown(&doc));
+        }
+        assert_eq!(markdown_to_pm("<!-- table of contents -->").doc.content[0].kind, nodes::TOC);
+        // `**Note: **` would not be bold
+        assert_eq!(pm_to_markdown(&markdown_to_pm("<b>Note: </b>text").doc), "**Note:** text\n");
+    }
+
+    #[test]
+    fn nested_lists_with_tags_do_not_overflow_the_stack() {
+        let lists: String = (0..300).map(|i| format!("{}- [ ] {}x{}\n", "  ".repeat(i), "<u>*".repeat(50), "*</u>".repeat(50))).collect();
+        parse_on_small_stack(lists);
+    }
+
+    #[test]
+    fn languages_have_the_names_of_the_editor() {
+        for (info, language) in
+            [("c++", "cpp"), ("C#", "csharp"), ("plain text", "plaintext"), ("js title=\"a\"", "js"), ("plain", "plain"), ("c++ title=\"a\"", "cpp")]
+        {
+            assert_eq!(markdown_to_pm(&format!("```{info}\nx\n```")).doc.content[0].attr_str("language"), Some(language), "{info}");
+        }
+    }
+
+    #[test]
+    fn many_tags_take_linear_time() {
+        let n = 20_000;
+        for md in
+            ["<u>".repeat(n), "</u>".repeat(n), "<u><b>".repeat(n) + &"</u></b>".repeat(n), "<a href='x'>".repeat(n) + &"</a>".repeat(n), "<img src=".repeat(n)]
+        {
+            let start = std::time::Instant::now();
+            markdown_to_pm(&md);
+            assert!(start.elapsed().as_secs() < 5, "{}", &md[..20]);
+        }
     }
 
     #[test]
