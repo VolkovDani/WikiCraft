@@ -295,7 +295,7 @@ fn labels_in(text: &str) -> Vec<&str> {
     text.split(", ").map(str::trim).filter(|v| !v.is_empty()).collect()
 }
 
-/// Does a property hold lists: a multi-select, several persons, or text like `Ann, Ben`? (as
+/// Does a property hold lists: a multi-select, files, several persons, or text like `Ann, Ben`? (as
 /// `isList` in the web app)
 fn is_list(rows: &[(String, Option<&Property>)]) -> bool {
     if rows.iter().any(|(_, typed)| typed.is_some_and(Property::is_list)) {
@@ -741,8 +741,11 @@ pub async fn snapshot(
                         std::iter::once((r.title.clone(), link(r.id)))
                             .chain(columns.iter().map(|c| {
                                 let text = props.iter().find(|(k, _)| k.eq_ignore_ascii_case(c)).map(|(_, v)| v.clone()).unwrap_or_default();
-                                // web addresses, a person and visible pages stay links; a cell has one target
+                                // web addresses, a person, a file and visible pages stay links; a cell has one target
                                 let target = typed.iter().find(|t| t.key.eq_ignore_ascii_case(c)).and_then(|t| {
+                                    if let [file] = t.files.as_slice() {
+                                        return Some(format!("{base}/api/attachments/{}/content", file.id));
+                                    }
                                     let v = t.value.as_ref()?.as_str()?;
                                     match t.kind.as_str() {
                                         "url" => Some(v.to_string()),

@@ -189,6 +189,7 @@ components:
       - multiselect
       - url
       - page
+      - file
     PageProperty:
       type: object
       properties:
@@ -196,8 +197,8 @@ components:
         type:
           $ref: '#/components/schemas/PropertyType'
         value:
-          description: string, number, list of strings (the labels of a multiselect, the ids of several persons) or null (user
-            and page properties hold ids)
+          description: string, number, list of strings (the labels of a multiselect, the ids of several persons, or of files)
+            or null (user and page properties hold ids)
         label:
           type:
           - string
@@ -210,6 +211,15 @@ components:
             - string
             - 'null'
           description: 'only for several persons: the name of each, null when gone'
+        files:
+          type: array
+          items:
+            type: object
+            properties:
+              id: *id002
+              filename: *id001
+              mediaType: *id001
+          description: 'only for files: attachments of the page'
     Page:
       type: object
       properties:
@@ -3762,7 +3772,7 @@ paths:
       tags:
       - Pages
       summary: 'Replace the page properties. Values: text, select and url strings, lists of labels for multiselect, numbers,
-        YYYY-MM-DD dates, user ids, page ids; null = empty'
+        YYYY-MM-DD dates, user ids, page ids, lists of attachment ids for file; null = empty'
       operationId: put_pages_id_properties
       parameters:
       - name: id

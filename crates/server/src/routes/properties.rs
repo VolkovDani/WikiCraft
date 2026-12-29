@@ -1,5 +1,5 @@
 //! Page properties: typed key/value fields (text, number, date, person, select, multi-select, URL,
-//! page link) shown in a panel above the page body. They are searchable, copied with the page,
+//! page link, files) shown in a panel above the page body. They are searchable, copied with the page,
 //! exported as Markdown front matter, and properties reports can show and filter by them.
 
 use std::collections::{HashMap, HashSet};
@@ -17,10 +17,12 @@ use crate::error::{ApiError, ApiResult};
 use crate::routes::search::{filter_visible, visible_spaces};
 use crate::routes::spaces::load_space;
 
-pub const KINDS: &[&str] = &["text", "number", "date", "user", "select", "multiselect", "url", "page"];
+pub const KINDS: &[&str] = &["text", "number", "date", "user", "select", "multiselect", "url", "page", "file"];
 const MAX_PROPERTIES: usize = 50;
 /// Persons in one property.
 const MAX_PEOPLE: usize = 50;
+/// Files in one property.
+const MAX_FILES: usize = 50;
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
@@ -42,6 +44,19 @@ pub struct Property {
     #[sqlx(skip)]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub people: Vec<Option<String>>,
+    /// the files of a file property
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<PropertyFile>,
+}
+
+/// An attachment of the page in a file property.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct PropertyFile {
+    pub id: Uuid,
+    pub filename: String,
+    pub media_type: String,
 }
 
 impl Property {
@@ -49,19 +64,21 @@ impl Property {
     pub fn display(&self) -> String {
         match self.kind.as_str() {
             "user" | "page" => self.label.clone().unwrap_or_default(),
+            "file" => self.labels().join(LABEL_SEPARATOR),
             _ => self.text_value.clone(),
         }
     }
 
-    /// Can it hold several values: a multi-select, or several persons?
+    /// Can it hold several values: a multi-select, files, or several persons?
     pub fn is_list(&self) -> bool {
-        self.kind == "multiselect" || !self.people.is_empty()
+        self.kind == "multiselect" || self.kind == "file" || !self.people.is_empty()
     }
 
-    /// The labels of a multi-select, or the names of several persons.
+    /// The labels of a multi-select, or the names of files or several persons.
     pub fn labels(&self) -> Vec<&str> {
         match self.kind.as_str() {
             "multiselect" => self.text_value.split(LABEL_SEPARATOR).filter(|l| !l.is_empty()).collect(),
+            "file" => self.files.iter().map(|f| f.filename.as_str()).collect(),
             _ => self.people.iter().flatten().map(String::as_str).collect(),
         }
     }
@@ -85,7 +102,7 @@ pub fn label_list(value: &Value) -> Option<(Vec<String>, String)> {
     Some((labels, text))
 }
 
-/// The ids of a person or page property: one as text, several persons as a list.
+/// The ids of a person, page or file property: one as text, several persons and files as a list.
 pub fn ids_in(value: Option<&Value>) -> Vec<Uuid> {
     let id = |v: &Value| v.as_str().and_then(|s| Uuid::parse_str(s.trim()).ok());
     match value {
@@ -105,6 +122,40 @@ pub fn people_value(people: &[(Uuid, String)]) -> (Option<Value>, String) {
     (value, people.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(LABEL_SEPARATOR))
 }
 
+/// Gives a file property these attachments of its page.
+pub async fn set_files(state: &AppState, page: Uuid, key: &str, ids: &[Uuid]) -> sqlx::Result<()> {
+    let (value, text) = files_value(state, page, ids).await?;
+    sqlx::query("UPDATE page_properties SET value = $3, text_value = $4 WHERE page_id = $1 AND key = $2 AND kind = 'file'")
+        .bind(page)
+        .bind(key)
+        .bind(value)
+        .bind(text)
+        .execute(&state.db)
+        .await?;
+    Ok(())
+}
+
+/// The file properties of a page and the ids of their files.
+pub async fn file_lists(state: &AppState, page: Uuid) -> sqlx::Result<Vec<(String, Vec<Uuid>)>> {
+    let rows: Vec<(String, Value)> = sqlx::query_as("SELECT key, value FROM page_properties WHERE page_id = $1 AND kind = 'file' AND value IS NOT NULL")
+        .bind(page)
+        .fetch_all(&state.db)
+        .await?;
+    Ok(rows.into_iter().map(|(key, value)| (key, ids_in(Some(&value)))).collect())
+}
+
+/// The value and text of a file property, without files that were deleted.
+async fn files_value(state: &AppState, page: Uuid, ids: &[Uuid]) -> sqlx::Result<(Option<Value>, String)> {
+    let files: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT id, filename FROM attachments WHERE id = ANY($1) AND page_id = $2 AND deleted_at IS NULL ORDER BY array_position($1, id)")
+            .bind(ids)
+            .bind(page)
+            .fetch_all(&state.db)
+            .await?;
+    let (ids, names): (Vec<Uuid>, Vec<String>) = files.into_iter().unzip();
+    Ok(((!ids.is_empty()).then(|| json!(ids)), names.join(LABEL_SEPARATOR)))
+}
+
 /// The properties of several pages, with names and titles resolved for `p` (pages `p`
 /// can't see keep a null label).
 pub async fn load_many(state: &AppState, p: &Principal, pages: &[Uuid]) -> ApiResult<HashMap<Uuid, Vec<Property>>> {
@@ -114,7 +165,15 @@ pub async fn load_many(state: &AppState, p: &Principal, pages: &[Uuid]) -> ApiRe
             .fetch_all(&state.db)
             .await?;
     let ids_of = |kind: &str| -> Vec<Uuid> { rows.iter().filter(|r| r.kind == kind).flat_map(|r| ids_in(r.value.as_ref())).collect() };
-    let (user_ids, page_ids) = (ids_of("user"), ids_of("page"));
+    let (user_ids, page_ids, file_ids) = (ids_of("user"), ids_of("page"), ids_of("file"));
+    let mut files: HashMap<Uuid, PropertyFile> = HashMap::new();
+    if !file_ids.is_empty() {
+        let found: Vec<PropertyFile> = sqlx::query_as("SELECT id, filename, media_type FROM attachments WHERE id = ANY($1) AND deleted_at IS NULL")
+            .bind(&file_ids)
+            .fetch_all(&state.db)
+            .await?;
+        files.extend(found.into_iter().map(|f| (f.id, f)));
+    }
     let mut names: HashMap<Uuid, String> = HashMap::new();
     if !user_ids.is_empty() {
         let found: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, name FROM users WHERE id = ANY($1)").bind(&user_ids).fetch_all(&state.db).await?;
@@ -132,6 +191,9 @@ pub async fn load_many(state: &AppState, p: &Principal, pages: &[Uuid]) -> ApiRe
     }
     let mut out: HashMap<Uuid, Vec<Property>> = HashMap::new();
     for r in &mut rows {
+        if r.kind == "file" {
+            r.files = ids_in(r.value.as_ref()).iter().filter_map(|id| files.get(id).cloned()).collect();
+        }
         if r.kind == "user" || r.kind == "page" {
             let found: Vec<Option<String>> = ids_in(r.value.as_ref()).iter().map(|id| names.get(id).cloned()).collect();
             let known: Vec<&str> = found.iter().flatten().map(String::as_str).collect();
@@ -180,7 +242,7 @@ fn bad(msg: impl Into<String>) -> ApiError {
 }
 
 /// Checks a value against its type: `(stored value, searchable text)`; empty values are null.
-async fn normalize(state: &AppState, p: &Principal, ws: Uuid, key: &str, kind: &str, value: Value) -> ApiResult<(Option<Value>, String)> {
+async fn normalize(state: &AppState, p: &Principal, ws: Uuid, page: Uuid, key: &str, kind: &str, value: Value) -> ApiResult<(Option<Value>, String)> {
     if !KINDS.contains(&kind) {
         return Err(bad(format!("unknown property type \"{kind}\"")));
     }
@@ -213,6 +275,30 @@ async fn normalize(state: &AppState, p: &Principal, ws: Uuid, key: &str, kind: &
             .collect();
         let people: Option<Vec<(Uuid, String)>> = ids.into_iter().map(|id| Some((id, names.get(&id)?.clone()))).collect();
         return Ok(people_value(&people.ok_or_else(|| bad(format!("\"{key}\": unknown person")))?));
+    }
+    if kind == "file" && !value.is_null() {
+        let list = match &value {
+            Value::Array(list) => list.as_slice(),
+            one => std::slice::from_ref(one),
+        };
+        let mut ids: Vec<Uuid> = Vec::new();
+        for v in list {
+            let id = v.as_str().and_then(|s| Uuid::parse_str(s.trim()).ok());
+            let id = id.ok_or_else(|| ApiError::bad_t("\"{key}\" must be files attached to the page", &[("key", &key)]))?;
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        if ids.len() > MAX_FILES {
+            return Err(ApiError::bad_t("\"{key}\" can have at most {count} files", &[("key", &key), ("count", &MAX_FILES)]));
+        }
+        // one that was deleted in the meantime is left out, one of another page is a mistake
+        let known: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM attachments WHERE id = ANY($1) AND page_id = $2").bind(&ids).bind(page).fetch_one(&state.db).await?;
+        if known != ids.len() as i64 {
+            return Err(ApiError::bad_t("\"{key}\" must be files attached to the page", &[("key", &key)]));
+        }
+        return Ok(files_value(state, page, &ids).await?);
     }
     let s = match &value {
         Value::Null => return Ok((None, String::new())),
@@ -289,7 +375,7 @@ pub async fn save(state: &AppState, p: &Principal, ws: Uuid, page: Uuid, props: 
         if !seen.insert(key.to_lowercase()) {
             return Err(bad(format!("\"{key}\" appears twice")));
         }
-        let (value, text) = normalize(state, p, ws, &key, &prop.kind, prop.value).await?;
+        let (value, text) = normalize(state, p, ws, page, &key, &prop.kind, prop.value).await?;
         rows.push((key, prop.kind, value, text));
     }
     let mut tx = state.db.begin().await?;

@@ -166,10 +166,10 @@ function BoardTag({ text, color, dot }: { text: string; color?: string; dot?: bo
 
 const parts = (text: string) => text.split(/,\s+/).map((p) => p.trim()).filter(Boolean)
 
-/** Is it a multi-select, or a property with several persons on a page? */
-const holdsSeveral = (rows: ReportRow[], col: string) => rows.some((r) => find(r.values, col)?.type === 'multiselect' || find(r.values, col)?.people)
+/** Is it a multi-select, a file property, or one with several persons on a page? */
+const holdsSeveral = (rows: ReportRow[], col: string) => rows.some((r) => ['multiselect', 'file'].includes(find(r.values, col)?.type ?? '') || find(r.values, col)?.people)
 
-/** Does this property hold lists: a multi-select, several persons, or text like `Ann, Ben`? */
+/** Does this property hold lists: a multi-select, files, several persons, or text like `Ann, Ben`? */
 function isList(rows: ReportRow[], col: string) {
   if (holdsSeveral(rows, col)) return true
   let several = false
@@ -190,7 +190,7 @@ type LabelColors = (property: string, value: string) => string | undefined
 function ReportValue({ row, col, list, short, colors }: { row: ReportRow; col: string; list: boolean; short?: boolean; colors: LabelColors }) {
   const prop = find(row.values, col)
   const text = find(row.properties, col) ?? ''
-  if (text && prop?.type === 'user') return <PropertyValue prop={prop} />
+  if (text && (prop?.type === 'user' || prop?.type === 'file')) return <PropertyValue prop={prop} />
   if (text && prop?.type === 'select') return <BoardTag text={text} color={colors(col, text)} />
   if (text && (list || (short && (!prop || prop.type === 'text') && parts(text).every((p) => p.length <= 32)))) return <>{parts(text).map((p, i) => <BoardTag key={i} text={p} color={colors(col, p)} />)}</>
   return prop && prop.value !== null ? <PropertyValue prop={prop} /> : <>{text}</>
@@ -209,6 +209,7 @@ function valuesOf(r: ReportRow, group: string, list: boolean) {
   const text = find(r.properties, group) ?? ''
   const prop = find(r.values, group)
   // not from the text: a name can have a comma
+  if (text && prop?.type === 'file') return prop.files?.map((f) => f.filename) ?? [text]
   if (text && prop?.type === 'user') return prop.people?.filter((name) => name !== null) ?? [text]
   return list && text ? parts(text) : [text]
 }
@@ -447,7 +448,7 @@ function PageLink({ page, direct, onOpen, children, ...rest }: { page: ReportRow
 
 /** Changes a property in the cell of a report. Enter, Tab and a click elsewhere save, Escape
  *  doesn't. It is outside the table, which would cut it off where it scrolls. */
-function CellEditor({ cell, name, type, initial, suggestions, colorOf, onSave, onClose }: { cell: HTMLElement; name: string; type: PropertyType; initial?: PageProperty; suggestions: string[]; colorOf: (label: string) => string; onSave: (value: PropertyData) => Promise<boolean>; onClose: () => void }) {
+function CellEditor({ cell, page, name, type, initial, suggestions, colorOf, onSave, onClose }: { cell: HTMLElement; page: string; name: string; type: PropertyType; initial?: PageProperty; suggestions: string[]; colorOf: (label: string) => string; onSave: (value: PropertyData) => Promise<boolean>; onClose: () => void }) {
   const box = useRef<HTMLDivElement>(null)
   const [value, setValue] = useState<PropertyData>(initial?.value ?? null)
   const [label, setLabel] = useState(initial?.label ?? null)
@@ -455,7 +456,7 @@ function CellEditor({ cell, name, type, initial, suggestions, colorOf, onSave, o
   const busy = useRef(false)
   const refused = useRef<PropertyData | undefined>(undefined)
   const save = async (v: PropertyData, leaving = false) => {
-    if (busy.current) return
+    if (busy.current || uploading.current) return
     const input = box.current?.querySelector('input')
     // half a number or date, or a name nobody was picked for: no value to save
     if (input?.validity.badInput || (v === null && (type === 'user' || type === 'page') && input?.value.trim())) {
@@ -470,14 +471,18 @@ function CellEditor({ cell, name, type, initial, suggestions, colorOf, onSave, o
     busy.current = false
   }
   const now = useRef({ leave: () => {}, close: onClose })
-  now.current = { leave: () => void save(value, true), close: onClose }
-  const focus = () => (box.current?.querySelector<HTMLElement>('input, textarea') ?? box.current?.querySelector('button'))?.focus({ preventScroll: true })
+  // not while files are uploaded: they would be missing
+  const uploading = useRef(false)
+  const cancelled = useRef(false)
+  now.current = { leave: () => { if (!uploading.current) void save(value, true) }, close: onClose }
+  const focus = () => (box.current?.querySelector<HTMLElement>('input:not([hidden]), textarea') ?? box.current?.querySelector('button'))?.focus({ preventScroll: true })
   useEffect(() => {
     const away = (e: PointerEvent) => { if (!box.current?.contains(e.target as Node)) now.current.leave() }
     // on the document: the focus is lost when the button that had it goes away
     const key = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return
       e.stopPropagation()
+      cancelled.current = true
       now.current.close()
     }
     const move = () => { if (cell.isConnected) setPlace(cell.getBoundingClientRect()) }
@@ -492,9 +497,11 @@ function CellEditor({ cell, name, type, initial, suggestions, colorOf, onSave, o
       window.removeEventListener('resize', move)
     }
   }, [cell])
-  // at first, and when a person or page was taken out
+  // at first, and when a person or page was taken out; not when the reader is elsewhere by now
+  const opened = useRef(false)
   useEffect(() => {
-    if (!box.current?.contains(document.activeElement)) focus()
+    if (!opened.current || !document.activeElement || document.activeElement === document.body) focus()
+    opened.current = true
   }, [value])
   const width = Math.min(Math.max(place.width, 240), window.innerWidth - 16)
   const left = document.documentElement.dir === 'rtl' ? place.right - width : place.left
@@ -513,7 +520,7 @@ function CellEditor({ cell, name, type, initial, suggestions, colorOf, onSave, o
       }}
       onKeyDown={(e) => {
         e.stopPropagation()
-        const stops = [...e.currentTarget.querySelectorAll<HTMLElement>('input, textarea, button, a')]
+        const stops = [...e.currentTarget.querySelectorAll<HTMLElement>('input:not([hidden]), textarea, button, a')]
         if (e.key === 'Tab' ? e.target === stops.at(e.shiftKey ? 0 : -1) : e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && !(e.target as Element).closest('button, a')) {
           e.preventDefault()
           void save(value, e.key === 'Tab')
@@ -525,6 +532,11 @@ function CellEditor({ cell, name, type, initial, suggestions, colorOf, onSave, o
         value={value}
         label={label}
         people={initial?.people}
+        files={initial?.files}
+        page={page}
+        onUploading={(on) => { uploading.current = on }}
+        // another cell was opened in the meantime
+        onUploaded={(v) => { if (!cancelled.current) void onSave(v) }}
         suggestions={suggestions}
         onChange={(v, l) => { setValue(v); setLabel(l ?? null) }}
         onPick={(v) => void save(v)}
@@ -602,7 +614,7 @@ function PropertiesTable({ rows, columns, title, group, groups, colors, memory, 
       }
     })
   }
-  // people and linked pages have no value that a group's name could give a new page
+  // people, files and linked pages have no value that a group's name could give a new page
   const canAdd = (value: string) => !!addUnder && (!value || canHoldLabel(typeOf(rows, group) ?? 'select'))
   const addLine = (value: string) => canAdd(value) && (
     <tr className="table-add">
@@ -667,6 +679,7 @@ function PropertiesTable({ rows, columns, title, group, groups, colors, memory, 
       <CellEditor
         key={`${editing.row.page.id} ${editing.col}`}
         cell={editing.cell}
+        page={editing.row.page.id}
         name={tr('Change {property} of “{title}”', { property: editing.col, title: editing.row.page.title })}
         type={find(editing.row.values, editing.col)?.type ?? typeOf(rows, editing.col) ?? 'text'}
         initial={find(editing.row.values, editing.col)}
