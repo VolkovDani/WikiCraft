@@ -220,6 +220,10 @@ components:
               filename: *id001
               mediaType: *id001
           description: 'only for files: attachments of the page'
+        colors:
+          type: object
+          additionalProperties: *id001
+          description: 'only for select and multiselect: the colours chosen in the space for the values this page has'
     Page:
       type: object
       properties:
@@ -3841,6 +3845,10 @@ paths:
                     values:
                       type: array
                       items: *id001
+                    colors:
+                      type: object
+                      additionalProperties: *id001
+                      description: the colours chosen for these values
         4XX:
           description: Error
           content:
@@ -3851,6 +3859,180 @@ paths:
       - {}
       - session: []
       - token: []
+  /spaces/{key}/properties/options:
+    get:
+      tags:
+      - Spaces
+      summary: The values of a select or multi-select property on the pages of the space that the caller sees, with their
+        colours
+      operationId: get_spaces_key_properties_options
+      parameters:
+      - name: key
+        in: path
+        required: true
+        schema: *id001
+      - name: property
+        in: query
+        required: false
+        description: name of the property
+        schema: *id001
+      - name: also
+        in: query
+        required: false
+        description: comma-separated values to list too when no page has them, if a colour was chosen for them
+        schema: *id001
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    value: *id001
+                    color:
+                      enum:
+                      - gray
+                      - brown
+                      - orange
+                      - yellow
+                      - green
+                      - blue
+                      - purple
+                      - pink
+                      - red
+                      - null
+                      description: the colour chosen for it
+                    pages: *id005
+                    editable:
+                      type: integer
+                      description: how many of these pages the caller may edit
+        4XX:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      security:
+      - {}
+      - session: []
+      - token: []
+    put:
+      tags:
+      - Spaces
+      summary: Choose the colour of a value of a select or multi-select property in the space (space editors); null = none
+        chosen
+      operationId: put_spaces_key_properties_options
+      parameters:
+      - name: key
+        in: path
+        required: true
+        schema: *id001
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                property: *id001
+                value: *id001
+                color:
+                  enum:
+                  - gray
+                  - brown
+                  - orange
+                  - yellow
+                  - green
+                  - blue
+                  - purple
+                  - pink
+                  - red
+                  - null
+              required:
+              - property
+              - value
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  color:
+                    type:
+                    - string
+                    - 'null'
+        4XX:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    post:
+      tags:
+      - Spaces
+      summary: Rename a value of a select or multi-select property on the pages of the space, or take it off them (space editors).
+        Only pages the caller may edit are changed. A new name that is already in use merges both
+      operationId: post_spaces_key_properties_options
+      parameters:
+      - name: key
+        in: path
+        required: true
+        schema: *id001
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                property: *id001
+                value: *id001
+                to:
+                  type:
+                  - string
+                  - 'null'
+                  description: the new name; null = remove the value
+                color:
+                  description: the colour of the new name, unless it is another value in use; without it, that of the old
+                    one
+                  enum:
+                  - gray
+                  - brown
+                  - orange
+                  - yellow
+                  - green
+                  - blue
+                  - purple
+                  - pink
+                  - red
+              required:
+              - property
+              - value
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  changed:
+                    type: integer
+                    description: pages changed
+                  kept:
+                    type: integer
+                    description: pages with the value that the caller sees but may not edit
+        4XX:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /pages/{id}/favorite:
     put:
       tags:

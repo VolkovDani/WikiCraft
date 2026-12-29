@@ -151,7 +151,16 @@ Enter for the first one found. A files property holds one file or several: uploa
 on it, or pick from the files already attached to the page. They are attachments of the page like any other.
 The **⋮** beside a file opens or renames it, takes it out of the property, or deletes it from the page.
 Click a value to change it right there: `Enter` or a click elsewhere saves, `Esc` leaves it as it was. Where
-the value is a link, use the pencil beside it. Click a property's name to rename it, change its type or remove it. Properties are searchable, copied with
+the value is a link, use the pencil beside it. Click a property's name to rename it, change its type or remove it.
+
+The values of a select or multi-select property are the same for the whole space. **Edit options…**, in the menu
+of the property's name and below the values where you pick one, lists them with the number of their pages.
+There you choose a value's colour, rename it on all pages at once (giving it the name of another value
+turns both into one), or remove it from all pages. It asks first and says how many pages change;
+pages that you may not edit keep the value. Filters and views of reports that name the old value have to be changed
+by hand, and a colour that a view of a report sets is used there instead.
+
+Properties are searchable, copied with
 the page, and part of exports (a table in HTML, front matter in Markdown).
 
 `/properties` inserts a **properties report**: a table of the pages in this space and their

@@ -2,17 +2,17 @@
 //! page link, files) shown in a panel above the page body. They are searchable, copied with the page,
 //! exported as Markdown front matter, and properties reports can show and filter by them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::app::AppState;
 use crate::auth::{CurrentUser, MaybeUser};
-use crate::authz::{Need, Principal, require_page};
+use crate::authz::{Need, Principal, Role, archived_among, editable_among, require_page};
 use crate::error::{ApiError, ApiResult};
 use crate::routes::search::{filter_visible, visible_spaces};
 use crate::routes::spaces::load_space;
@@ -23,6 +23,10 @@ const MAX_PROPERTIES: usize = 50;
 const MAX_PEOPLE: usize = 50;
 /// Files in one property.
 const MAX_FILES: usize = 50;
+/// The longest value of a select property or label of a multi-select.
+const MAX_LABEL: usize = 200;
+/// The colours a value of a select or multi-select property can have.
+pub const COLORS: &[&str] = &["gray", "brown", "orange", "yellow", "green", "blue", "purple", "pink", "red"];
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
@@ -48,6 +52,11 @@ pub struct Property {
     #[sqlx(skip)]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<PropertyFile>,
+    /// the colours chosen in the space for the value of a select property or the labels of a
+    /// multi-select
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub colors: BTreeMap<String, String>,
 }
 
 /// An attachment of the page in a file property.
@@ -74,11 +83,12 @@ impl Property {
         self.kind == "multiselect" || self.kind == "file" || !self.people.is_empty()
     }
 
-    /// The labels of a multi-select, or the names of files or several persons.
+    /// The labels of a multi-select, the value of a select, or the names of files or several persons.
     pub fn labels(&self) -> Vec<&str> {
         match self.kind.as_str() {
             "multiselect" => self.text_value.split(LABEL_SEPARATOR).filter(|l| !l.is_empty()).collect(),
             "file" => self.files.iter().map(|f| f.filename.as_str()).collect(),
+            "select" => Some(self.text_value.as_str()).filter(|v| !v.is_empty()).into_iter().collect(),
             _ => self.people.iter().flatten().map(String::as_str).collect(),
         }
     }
@@ -189,6 +199,17 @@ pub async fn load_many(state: &AppState, p: &Principal, pages: &[Uuid]) -> ApiRe
         let visible = filter_visible(state, p, &spaces, &pairs).await?;
         names.extend(found.into_iter().filter(|(id, _, _)| visible.contains(id)).map(|(id, _, title)| (id, title)));
     }
+    let labelled: Vec<Uuid> = rows.iter().filter(|r| r.kind == "select" || r.kind == "multiselect").map(|r| r.page_id).collect();
+    if !labelled.is_empty() {
+        let spaces: HashMap<Uuid, Uuid> =
+            sqlx::query_as("SELECT id, space_id FROM pages WHERE id = ANY($1)").bind(&labelled).fetch_all(&state.db).await?.into_iter().collect();
+        let colors = colors_in(state, &spaces.values().copied().collect::<HashSet<_>>().into_iter().collect::<Vec<_>>()).await?;
+        for r in rows.iter_mut().filter(|r| r.kind == "select" || r.kind == "multiselect") {
+            if let Some(of_key) = spaces.get(&r.page_id).and_then(|space| colors.get(&(*space, r.key.to_lowercase()))) {
+                r.colors = r.labels().into_iter().filter_map(|l| Some((l.to_string(), of_key.get(&l.to_lowercase())?.clone()))).collect();
+            }
+        }
+    }
     let mut out: HashMap<Uuid, Vec<Property>> = HashMap::new();
     for r in &mut rows {
         if r.kind == "file" {
@@ -207,6 +228,50 @@ pub async fn load_many(state: &AppState, p: &Principal, pages: &[Uuid]) -> ApiRe
         out.entry(r.page_id).or_default().push(r);
     }
     Ok(out)
+}
+
+/// The colours chosen in these spaces: (space, name of the property) → value → colour. Names and
+/// values are in lower case.
+async fn colors_in(state: &AppState, spaces: &[Uuid]) -> sqlx::Result<HashMap<(Uuid, String), HashMap<String, String>>> {
+    let rows: Vec<(Uuid, String, String, String)> =
+        sqlx::query_as("SELECT space_id, key, value, color FROM property_colors WHERE space_id = ANY($1)").bind(spaces).fetch_all(&state.db).await?;
+    let mut out: HashMap<(Uuid, String), HashMap<String, String>> = HashMap::new();
+    for (space, key, value, color) in rows {
+        out.entry((space, key)).or_default().insert(value, color);
+    }
+    Ok(out)
+}
+
+/// Gives a copy of a space the colours of the values its pages have.
+pub async fn copy_colors(state: &AppState, from: Uuid, to: Uuid) -> sqlx::Result<()> {
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT DISTINCT pp.key, pp.kind, pp.text_value FROM page_properties pp JOIN pages pg ON pg.id = pp.page_id
+         WHERE pg.space_id = $1 AND pp.kind IN ('select', 'multiselect') AND pp.text_value <> ''",
+    )
+    .bind(to)
+    .fetch_all(&state.db)
+    .await?;
+    let colors = colors_in(state, &[from]).await?;
+    for (key, kind, text) in rows {
+        let key = key.to_lowercase();
+        let Some(of_key) = colors.get(&(from, key.clone())) else { continue };
+        for value in labels_of(&kind, &text).into_iter().map(str::to_lowercase) {
+            let Some(color) = of_key.get(&value) else { continue };
+            sqlx::query("INSERT INTO property_colors (space_id, key, value, color) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING")
+                .bind(to)
+                .bind(&key)
+                .bind(&value)
+                .bind(color)
+                .execute(&state.db)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// The labels in the text of a multi-select, or the one value of a select.
+fn labels_of<'a>(kind: &str, text: &'a str) -> Vec<&'a str> {
+    if kind == "multiselect" { text.split(LABEL_SEPARATOR).filter(|l| !l.is_empty()).collect() } else { vec![text] }
 }
 
 pub async fn load(state: &AppState, p: &Principal, page: Uuid) -> ApiResult<Vec<Property>> {
@@ -248,7 +313,7 @@ async fn normalize(state: &AppState, p: &Principal, ws: Uuid, page: Uuid, key: &
     }
     if kind == "multiselect" && !value.is_null() {
         let (labels, text) = label_list(&value).ok_or_else(|| bad(format!("\"{key}\": not a valid {kind} value")))?;
-        if labels.iter().any(|l| l.chars().count() > 200) || text.chars().count() > 5000 {
+        if labels.iter().any(|l| l.chars().count() > MAX_LABEL) || text.chars().count() > 5000 {
             return Err(bad(format!("\"{key}\" is too long")));
         }
         return Ok(((!labels.is_empty()).then(|| json!(labels)), text));
@@ -315,7 +380,7 @@ async fn normalize(state: &AppState, p: &Principal, ws: Uuid, page: Uuid, key: &
             (Some(Value::String(s.clone())), s)
         }
         "select" => {
-            if s.chars().count() > 200 {
+            if s.chars().count() > MAX_LABEL {
                 return Err(bad(format!("\"{key}\" is too long")));
             }
             (Some(Value::String(s.clone())), s)
@@ -426,6 +491,9 @@ pub struct KeyUse {
     pages: usize,
     /// the most used text and select values, and labels of multi-selects
     values: Vec<String>,
+    /// the colours chosen for these values
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    colors: BTreeMap<String, String>,
 }
 
 /// `GET /api/spaces/{key}/properties`: property names used on pages of a space (that the
@@ -462,17 +530,278 @@ pub async fn space_keys(State(state): State<AppState>, MaybeUser(user): MaybeUse
         }
         *a.kinds.entry(kind).or_default() += 1;
     }
+    let chosen = colors_in(&state, &[space.id]).await?;
     let mut out: Vec<KeyUse> = by_key
-        .into_values()
-        .map(|a| {
+        .into_iter()
+        .map(|(lower, a)| {
             let kind = a.kinds.into_iter().max_by(|x, y| x.1.cmp(&y.1).then_with(|| y.0.cmp(&x.0))).map(|(k, _)| k).unwrap_or_else(|| "text".into());
             let mut values: Vec<(String, usize)> = a.values.into_iter().collect();
             values.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.to_lowercase().cmp(&y.0.to_lowercase())));
-            KeyUse { key: a.key, kind, pages: a.pages, values: values.into_iter().take(30).map(|(v, _)| v).collect() }
+            let values: Vec<String> = values.into_iter().take(30).map(|(v, _)| v).collect();
+            let of_key = chosen.get(&(space.id, lower));
+            let colors = values.iter().filter_map(|v| Some((v.clone(), of_key?.get(&v.to_lowercase())?.clone()))).collect();
+            KeyUse { key: a.key, kind, pages: a.pages, values, colors }
         })
         .collect();
     out.sort_by(|x, y| y.pages.cmp(&x.pages).then_with(|| x.key.to_lowercase().cmp(&y.key.to_lowercase())));
     Ok(Json(out))
+}
+
+/// A page of a space with a value in a select or multi-select property.
+struct Holder {
+    page: Uuid,
+    key: String,
+    kind: String,
+    text: String,
+    /// may the caller edit the page?
+    editable: bool,
+}
+
+impl Holder {
+    fn labels(&self) -> Vec<&str> {
+        labels_of(&self.kind, &self.text)
+    }
+}
+
+/// The pages of a space that the caller sees and that have a value in this property.
+async fn holders(state: &AppState, p: &Principal, space: Uuid, property: &str) -> ApiResult<Vec<Holder>> {
+    let rows: Vec<(Uuid, String, String, String)> = sqlx::query_as(
+        "SELECT pp.page_id, pp.key, pp.kind, pp.text_value FROM page_properties pp JOIN pages pg ON pg.id = pp.page_id
+         WHERE pg.space_id = $1 AND pg.deleted_at IS NULL AND lower(pp.key) = lower($2) AND pp.kind IN ('select', 'multiselect') AND pp.text_value <> ''
+         ORDER BY pp.page_id",
+    )
+    .bind(space)
+    .bind(property)
+    .fetch_all(&state.db)
+    .await?;
+    let pairs: Vec<(Uuid, Uuid)> = rows.iter().map(|r| (r.0, space)).collect();
+    let visible = filter_visible(state, p, &visible_spaces(state, p).await?, &pairs).await?;
+    let archived = archived_among(state, &pairs.iter().map(|(id, _)| *id).collect::<Vec<_>>()).await?;
+    let editable = editable_among(state, p, &pairs).await?;
+    Ok(rows
+        .into_iter()
+        .filter(|r| visible.contains(&r.0))
+        .map(|(page, key, kind, text)| Holder { page, key, kind, text, editable: editable.contains(&page) && !archived.contains(&page) })
+        .collect())
+}
+
+#[derive(Deserialize)]
+pub struct OptionsQuery {
+    property: String,
+    /// values to list as well when no page has them, if a colour was chosen for them (separated
+    /// by commas): the empty columns of a board
+    also: Option<String>,
+}
+
+/// A value in use in a select or multi-select property.
+#[derive(Serialize)]
+pub struct PropertyOption {
+    value: String,
+    /// the colour chosen for it (null: from its text)
+    color: Option<String>,
+    /// the pages with it that the caller sees, and how many of them the caller may edit
+    pages: usize,
+    editable: usize,
+}
+
+/// `GET /api/spaces/{key}/properties/options?property=`: the values of a select or multi-select
+/// property on the pages of a space that the caller sees, by name.
+pub async fn options(
+    State(state): State<AppState>,
+    MaybeUser(user): MaybeUser,
+    Path(key): Path<String>,
+    Query(q): Query<OptionsQuery>,
+) -> ApiResult<Json<Vec<PropertyOption>>> {
+    let p = Principal::load(&state, user).await?;
+    let (space, _) = load_space(&state, &p, &key).await?;
+    let property = clean_key(&q.property);
+    // by the value in lower case; the most used spelling is shown
+    let mut found: HashMap<String, (HashMap<String, usize>, usize)> = HashMap::new();
+    for h in holders(&state, &p, space.id, &property).await? {
+        for label in h.labels() {
+            let (spellings, editable) = found.entry(label.to_lowercase()).or_default();
+            *spellings.entry(label.to_string()).or_default() += 1;
+            *editable += usize::from(h.editable);
+        }
+    }
+    let colors = colors_in(&state, &[space.id]).await?.remove(&(space.id, property.to_lowercase())).unwrap_or_default();
+    let unused: Vec<(String, PropertyOption)> = q
+        .also
+        .iter()
+        .flat_map(|v| v.split(','))
+        .map(|v| (v.trim().to_lowercase(), v.trim()))
+        .filter(|(lower, _)| !found.contains_key(lower))
+        .filter_map(|(lower, v)| {
+            let color = Some(colors.get(&lower)?.clone());
+            Some((lower, PropertyOption { value: v.to_string(), color, pages: 0, editable: 0 }))
+        })
+        .collect();
+    let mut out: Vec<(String, PropertyOption)> = found
+        .into_iter()
+        .map(|(lower, (spellings, editable))| {
+            let pages = spellings.values().sum();
+            let value = spellings.into_iter().max_by(|x, y| x.1.cmp(&y.1).then_with(|| y.0.cmp(&x.0))).map(|(v, _)| v).unwrap_or_default();
+            let color = colors.get(&lower).cloned();
+            (lower, PropertyOption { value, color, pages, editable })
+        })
+        .chain(unused)
+        .collect();
+    out.sort_by(|x, y| x.0.cmp(&y.0));
+    Ok(Json(out.into_iter().map(|(_, o)| o).collect()))
+}
+
+/// The name of a property and one of its values, both in lower case.
+fn option_of(property: &str, value: &str) -> ApiResult<(String, String)> {
+    let (property, value) = (clean_key(property).to_lowercase(), value.trim().to_lowercase());
+    if property.is_empty() || property.chars().count() > 100 || value.is_empty() || value.chars().count() > MAX_LABEL {
+        return Err(ApiError::bad("name a property and one of its values"));
+    }
+    Ok((property, value))
+}
+
+#[derive(Deserialize)]
+pub struct OptionColor {
+    property: String,
+    value: String,
+    /// null: back to the one from the text
+    color: Option<String>,
+}
+
+/// `PUT /api/spaces/{key}/properties/options` `{property, value, color}`: the colour of a value
+/// everywhere in the space (space editors).
+pub async fn set_option_color(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(key): Path<String>,
+    Json(req): Json<OptionColor>,
+) -> ApiResult<Json<Value>> {
+    let p = Principal::load(&state, Some(user)).await?;
+    let (space, role) = load_space(&state, &p, &key).await?;
+    if role < Role::Editor {
+        return Err(ApiError::Forbidden);
+    }
+    let (property, value) = option_of(&req.property, &req.value)?;
+    match &req.color {
+        Some(color) if !COLORS.contains(&color.as_str()) => return Err(ApiError::bad("unknown colour")),
+        Some(color) => {
+            sqlx::query(
+                "INSERT INTO property_colors (space_id, key, value, color) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (space_id, key, value) DO UPDATE SET color = EXCLUDED.color",
+            )
+            .bind(space.id)
+            .bind(&property)
+            .bind(&value)
+            .bind(color)
+            .execute(&state.db)
+            .await?;
+        }
+        None => {
+            sqlx::query("DELETE FROM property_colors WHERE space_id = $1 AND key = $2 AND value = $3")
+                .bind(space.id)
+                .bind(&property)
+                .bind(&value)
+                .execute(&state.db)
+                .await?;
+        }
+    }
+    Ok(Json(json!({ "color": req.color })))
+}
+
+#[derive(Deserialize)]
+pub struct OptionChange {
+    property: String,
+    value: String,
+    /// the new name, which can be another value in use (both become one); null: take it off the pages
+    to: Option<String>,
+    /// the colour of the new name, unless it is another value in use; without it, that of the old one
+    color: Option<String>,
+}
+
+/// `POST /api/spaces/{key}/properties/options` `{property, value, to, color}`: renames a value on the
+/// pages of a space, or takes it off them. Only the pages that the caller may edit are changed;
+/// the answer counts them and those the caller sees but may not edit.
+pub async fn change_option(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(key): Path<String>,
+    Json(req): Json<OptionChange>,
+) -> ApiResult<Json<Value>> {
+    let (ws, me) = (user.workspace_id, user.id);
+    let p = Principal::load(&state, Some(user)).await?;
+    let (space, role) = load_space(&state, &p, &key).await?;
+    if role < Role::Editor {
+        return Err(ApiError::Forbidden);
+    }
+    let (property, from) = option_of(&req.property, &req.value)?;
+    let to = req.to.as_deref().map(clean_key);
+    if to.as_ref().is_some_and(|t| t.is_empty() || t.chars().count() > MAX_LABEL) {
+        return Err(ApiError::bad_t("a value needs 1 to {count} characters", &[("count", &MAX_LABEL)]));
+    }
+    if req.color.as_ref().is_some_and(|c| !COLORS.contains(&c.as_str())) {
+        return Err(ApiError::bad("unknown colour"));
+    }
+    let all = holders(&state, &p, space.id, &property).await?;
+    let has = |h: &Holder, value: &str| h.labels().iter().any(|l| l.to_lowercase() == value);
+    // a value in use keeps the colour it has
+    let merged = to.as_ref().is_some_and(|t| all.iter().any(|h| has(h, &t.to_lowercase())));
+    let found: Vec<Holder> = all.into_iter().filter(|h| has(h, &from)).collect();
+    if to.as_ref().is_some_and(|t| t.contains(',')) && found.iter().any(|h| h.kind == "multiselect") {
+        return Err(ApiError::bad("a value of a multi-select can't contain a comma"));
+    }
+    let kept = found.iter().filter(|h| !h.editable).count();
+    let mut changed: Vec<Uuid> = Vec::new();
+    let mut tx = state.db.begin().await?;
+    for h in found.iter().filter(|h| h.editable) {
+        let mut seen = HashSet::new();
+        let labels: Vec<&str> = h
+            .labels()
+            .into_iter()
+            .filter_map(|l| if l.to_lowercase() == from { to.as_deref() } else { Some(l) })
+            .filter(|l| seen.insert(l.to_lowercase()))
+            .collect();
+        let text = labels.join(LABEL_SEPARATOR);
+        let value = match labels.first() {
+            None => None,
+            Some(_) if h.kind == "multiselect" => Some(json!(labels)),
+            Some(one) => Some(json!(one)),
+        };
+        // not on a page whose value was changed in the meantime
+        let done = sqlx::query("UPDATE page_properties SET value = $5, text_value = $6 WHERE page_id = $1 AND key = $2 AND kind = $3 AND text_value = $4")
+            .bind(h.page)
+            .bind(&h.key)
+            .bind(&h.kind)
+            .bind(&h.text)
+            .bind(value)
+            .bind(&text)
+            .execute(&mut *tx)
+            .await?;
+        if done.rows_affected() > 0 {
+            changed.push(h.page);
+        }
+    }
+    if let Some(to) = to.as_ref().filter(|_| !merged) {
+        // the old name keeps its colour, for pages that still have it; one left from an earlier use
+        // of the new name goes
+        sqlx::query(
+            "INSERT INTO property_colors (space_id, key, value, color)
+             SELECT $1, $2, $4, c FROM (SELECT COALESCE($5, (SELECT color FROM property_colors WHERE space_id = $1 AND key = $2 AND value = $3)) AS c) x
+             WHERE c IS NOT NULL ON CONFLICT (space_id, key, value) DO UPDATE SET color = EXCLUDED.color",
+        )
+        .bind(space.id)
+        .bind(&property)
+        .bind(&from)
+        .bind(to.to_lowercase())
+        .bind(&req.color)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    for page in &changed {
+        state.search.enqueue(*page);
+    }
+    let what = json!({"property": property, "value": req.value, "to": to, "pages": changed.len()});
+    crate::audit::log(&state, ws, Some(me), "property.value", Some("space"), Some(space.id), what).await;
+    Ok(Json(json!({ "changed": changed.len(), "kept": kept })))
 }
 
 /// One condition of a properties report filter (`Status = Done; Effort >= 3`).

@@ -2512,6 +2512,110 @@ test('a value is changed with a click on it, and a property is only removed afte
   await ctx.close()
 })
 
+test('the values of a property are coloured, renamed and removed for the whole space', async ({ browser }) => {
+  const ctx = await browser.newContext({ storageState: ownerState })
+  const headers = { 'x-wikicraft': '1' }
+  const create = async (title: string, parentId?: string) => {
+    const r = await ctx.request.post('/api/pages', { headers, data: { spaceKey: 'PRODUCT', title, parentId, markdown: title } })
+    expect(r.status()).toBe(201)
+    return (await r.json()).id as string
+  }
+  const parent = await create('Machines')
+  const add = async (title: string, state: string, parts: string[]) => {
+    const id = await create(title, parent)
+    const properties = [{ key: 'Machine state', type: 'select', value: state }, { key: 'Parts', type: 'multiselect', value: parts }]
+    const r = await ctx.request.put(`/api/pages/${id}/properties`, { headers, data: { properties } })
+    expect(r.ok(), await r.text()).toBe(true)
+    return id
+  }
+  const mill = await add('Mill', 'In progress', ['Motor', 'Belt'])
+  const lathe = await add('Lathe', 'In progress', ['Belt'])
+  await add('Press', 'Done', ['Pump'])
+  const views = JSON.stringify([{ name: 'All', headings: 'Machine state, Parts' }, { name: 'Board', group: 'Machine state', groupValues: 'Done:red, In progress:blue' }])
+  await ctx.request.put(`/api/pages/${parent}/content`, { headers, data: { content: { type: 'doc', content: [{ type: 'macro', attrs: { name: 'detailssummary', params: { parent: '@self', views } } }] } } })
+  const saved = async (id: string) => (await (await ctx.request.get(`/api/pages/${id}/properties`)).json()).properties.map((p: { value: unknown }) => p.value)
+
+  const page = await ctx.newPage()
+  await page.goto(`/pages/${mill}`)
+  const props = page.getByRole('table', { name: 'Page properties' })
+  const chip = (text: string) => props.locator('.prop-chip').filter({ hasText: text })
+  await expect(chip('In progress')).toHaveAttribute('data-color', 'blue')
+  const options = page.getByRole('dialog', { name: 'Options of “Machine state”' })
+  const option = (name: string) => options.getByRole('group', { name, exact: true })
+
+  // from the menu of the name: a colour, for all pages
+  await props.getByRole('button', { name: 'Machine state', exact: true }).click()
+  await props.getByRole('button', { name: 'Edit options…' }).click()
+  await expect(option('In progress')).toContainText('2 pages')
+  await expect(option('Done')).toContainText('1 page')
+  await option('In progress').getByLabel('Colour of “In progress”').selectOption('Purple')
+  await expect(chip('In progress')).toHaveAttribute('data-color', 'purple')
+  // a new name: asks first, and Cancel puts the old one back
+  const name = options.getByLabel('Name of “In progress”')
+  await name.fill('Being repaired')
+  page.once('dialog', (d) => { expect(d.message()).toContain('Pages that change: 2'); void d.dismiss() })
+  await name.press('Enter')
+  await option('In progress').getByRole('button', { name: 'Cancel' }).click()
+  await expect(name).toHaveValue('In progress')
+  expect(await saved(lathe)).toEqual(['In progress', ['Belt']])
+  await name.fill('Being repaired')
+  page.once('dialog', (d) => void d.accept())
+  await option('In progress').getByRole('button', { name: 'Rename' }).click()
+  await expect(option('Being repaired')).toContainText('2 pages')
+  await expect(chip('Being repaired')).toHaveAttribute('data-color', 'purple')
+  expect(await saved(lathe)).toEqual(['Being repaired', ['Belt']])
+  await page.keyboard.press('Escape')
+  await expect(options).toHaveCount(0)
+  await expect(props.getByRole('button', { name: 'Machine state', exact: true })).toBeFocused()
+
+  // the report has the same colours, but for one that a view sets
+  await page.goto(`/pages/${parent}`)
+  const report = page.locator('[data-macro="detailssummary"]')
+  await expect(report.locator('.board-tag').filter({ hasText: 'Being repaired' }).first()).toHaveAttribute('data-color', 'purple')
+  await report.getByRole('tab', { name: 'Board' }).click()
+  await expect(report.getByRole('region', { name: 'Being repaired' }).locator('header .board-tag')).toHaveAttribute('data-color', 'purple')
+  await expect(report.getByRole('region', { name: 'Done' }).locator('header .board-tag')).toHaveAttribute('data-color', 'red')
+
+  // also in a column without a page, and a view can go back to the usual colour
+  const h = { headers, data: { property: 'Machine state', value: 'Done', color: 'pink' } }
+  await ctx.request.put('/api/spaces/PRODUCT/properties/options', h)
+  await ctx.request.put('/api/spaces/PRODUCT/properties/options', { headers, data: { ...h.data, value: 'In progress', color: 'brown' } })
+  await page.reload()
+  const column = (name: string) => report.getByRole('region', { name }).locator('header .board-tag')
+  await expect(column('In progress')).toHaveAttribute('data-color', 'brown')
+  await report.getByRole('button', { name: 'View settings' }).click()
+  const settings = report.getByRole('group', { name: 'View settings' })
+  await settings.getByRole('button', { name: 'Group' }).click()
+  await settings.getByLabel('Colour of “In progress”').selectOption('Blue')
+  await expect(column('In progress')).toHaveAttribute('data-color', 'blue')
+  await settings.getByLabel('Colour of “Done”').selectOption('Green')
+  await expect(column('Done')).toHaveAttribute('data-color', 'green')
+  await page.keyboard.press('Escape')
+
+  // from a cell: what was changed there is saved first
+  await report.getByRole('tab', { name: 'All' }).click()
+  await report.getByRole('button', { name: 'Change Parts of “Lathe”' }).click()
+  const cell = page.locator('.cell-editor')
+  await cell.getByLabel('Value').fill('Lamp')
+  await cell.getByRole('button', { name: 'Edit options…' }).click()
+  const parts = page.getByRole('dialog', { name: 'Options of “Parts”' })
+  await expect(parts.getByRole('group')).toHaveCount(4)
+  await expect(cell).toHaveCount(0)
+  // to a name in use: both become one
+  page.once('dialog', (d) => { expect(d.message()).toContain('already in use'); void d.accept() })
+  await parts.getByLabel('Name of “Motor”').fill('belt')
+  await parts.getByLabel('Name of “Motor”').press('Enter')
+  await expect(parts.getByRole('group')).toHaveCount(3)
+  expect(await saved(mill)).toEqual(['Being repaired', ['Belt']])
+  page.once('dialog', (d) => void d.accept())
+  await parts.getByRole('button', { name: 'Remove “Belt” from all pages…' }).click()
+  await expect(parts.getByRole('group')).toHaveCount(2)
+  expect([await saved(mill), await saved(lathe)]).toEqual([['Being repaired', null], ['Being repaired', ['Lamp']]])
+  await parts.getByRole('button', { name: 'Close' }).click()
+  await expect(report.locator('tbody')).not.toContainText('Belt')
+  await ctx.close()
+})
+
 test('a person property takes several people, in the panel and in the cells of a report', async ({ browser }) => {
   const ctx = await browser.newContext({ storageState: ownerState })
   const headers = { 'x-wikicraft': '1' }

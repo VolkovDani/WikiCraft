@@ -334,7 +334,7 @@ async fn typed_page_properties_panel_search_and_reports() {
     app.put(&owner, &format!("/pages/{}/properties", below_home[0]), status).await;
     for (params, expected) in [
         (json!({"parent": "@self", "group": "status", "layout": "table", "headings": "Effort"}), vec!["Draco", "Cygnus", "Eridanus"]),
-        (json!({"parent": "@self", "group": "Status", "groupValues": "@none:gray, Open:red, Done"}), vec!["Eridanus", "Cygnus", "Draco"]),
+        (json!({"parent": "@self", "group": "Status", "groupValues": "@none:gray, Open:red, Done:green!"}), vec!["Eridanus", "Cygnus", "Draco"]),
         (json!({"parent": "@self", "group": "Status", "groupHidden": "Open", "sortBy": "Effort"}), vec!["Draco", "Eridanus"]),
         (json!({"parent": "@self", "group": "Status", "groupHidden": "@none, Open"}), vec!["Draco"]),
     ] {
@@ -806,4 +806,159 @@ async fn file_properties() {
     assert_eq!(r["properties"][0]["value"], json!([plan]));
     let (st, r) = app.put(&owner, &path(&ids["Apollo"]), papers(json!([photo, plan]))).await;
     assert_eq!((st, &r["properties"][0]["value"]), (200, &json!([plan])));
+}
+
+/// The values of select and multi-select properties: coloured, renamed and removed for a space.
+#[tokio::test(flavor = "multi_thread")]
+async fn property_options() {
+    let app = common::spawn().await;
+    let owner = app.setup().await;
+    let (_, me) = app.get(&owner, "/me").await;
+    let owner_id = me["user"]["id"].as_str().unwrap().to_string();
+    let (editor, editor_id) = app.user(&owner, "eda@acme.test", "member").await;
+    let (viewer, viewer_id) = app.user(&owner, "vic@acme.test", "member").await;
+    for key in ["PRJ", "OPS"] {
+        app.post(&owner, "/spaces", json!({"key": key, "name": key, "defaultRole": "none"})).await;
+        let grants = json!([{"subjectType": "user", "subjectId": owner_id, "role": "admin"}, {"subjectType": "user", "subjectId": editor_id, "role": "editor"},
+            {"subjectType": "user", "subjectId": viewer_id, "role": "viewer"}]);
+        let (st, r) = app.put(&owner, &format!("/spaces/{key}/permissions"), json!({"defaultRole": "none", "grants": grants})).await;
+        assert!(st < 300, "{r}");
+    }
+    let mut ids = std::collections::HashMap::new();
+    for (space, title, status, tags) in [
+        ("PRJ", "Apollo", "In progress", json!(["CO", "H2"])),
+        ("PRJ", "Borealis", "in progress", json!(["H2", "co", "O2"])),
+        ("PRJ", "Cassini", "Done", json!(["O2"])),
+        ("PRJ", "Locked", "In progress", json!(["CO"])),
+        ("PRJ", "Secret", "In progress", json!(["CO"])),
+        ("PRJ", "Old", "In progress", json!(["CO"])),
+        ("OPS", "Other", "In progress", json!(["CO"])),
+    ] {
+        let (_, page) = app.post(&owner, "/pages", json!({"spaceKey": space, "title": title})).await;
+        let id = page["id"].as_str().unwrap().to_string();
+        let props = json!({"properties": [{"key": "Status", "type": "select", "value": status}, {"key": "Gas", "type": "multiselect", "value": tags},
+            {"key": "Note", "type": "text", "value": "In progress"}]});
+        assert_eq!(app.put(&owner, &format!("/pages/{id}/properties"), props).await.0, 200);
+        ids.insert(title, id);
+    }
+    for (title, kind) in [("Locked", "edit"), ("Secret", "view")] {
+        let only = json!({"restrictions": [{"kind": kind, "subjectType": "user", "subjectId": owner_id}]});
+        let (st, r) = app.put(&owner, &format!("/pages/{}/restrictions", ids[title]), only).await;
+        assert!(st < 300, "{r}");
+    }
+    let (st, r) = app.post(&owner, &format!("/pages/{}/archive", ids["Old"]), json!({})).await;
+    assert!(st < 300, "{r}");
+    let path = "/spaces/PRJ/properties/options";
+    let values = |title: &str| {
+        let url = format!("/pages/{}/properties", ids[title]);
+        let (app, owner) = (&app, &owner);
+        async move {
+            let (_, r) = app.get(owner, &url).await;
+            (r["properties"][0].clone(), r["properties"][1].clone(), r["properties"][2]["value"].clone())
+        }
+    };
+
+    // what is in use, in any case; pages the caller can't see aren't counted
+    let (st, r) = app.get(&editor, &format!("{path}?property=status")).await;
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(r, json!([{"value": "Done", "color": null, "pages": 1, "editable": 1}, {"value": "In progress", "color": null, "pages": 4, "editable": 2}]));
+    let (_, r) = app.get(&owner, &format!("{path}?property=Status")).await;
+    assert_eq!((&r[1]["pages"], &r[1]["editable"]), (&json!(5), &json!(4)), "an archived page isn't edited");
+    assert_eq!(app.get(&owner, &format!("{path}?property=Note")).await.1, json!([]), "no text properties");
+
+    // colours: editors of the space only
+    let paint = |value: &str, color: Value| json!({"property": "Status", "value": value, "color": color});
+    assert_eq!(app.put(&viewer, path, paint("Done", json!("green"))).await.0, 403);
+    assert_eq!(app.put(&editor, path, paint("Done", json!("#ff0000"))).await.0, 400);
+    assert_eq!(app.put(&editor, path, paint(" ", json!("green"))).await.0, 400);
+    assert_eq!(app.put(&editor, path, paint("Done", json!("purple"))).await.0, 200);
+    assert_eq!(app.put(&editor, path, paint("In Progress", json!("pink"))).await.0, 200);
+    assert_eq!(app.put(&editor, path, json!({"property": "gas", "value": "h2", "color": "red"})).await.0, 200);
+    let (status, gas, _) = values("Borealis").await;
+    assert_eq!((&status["colors"], &gas["colors"]), (&json!({"in progress": "pink"}), &json!({"H2": "red"})));
+    let (_, r) = app.get(&owner, "/reports/properties?spaces=PRJ,OPS").await;
+    let color = |title: &str| r["rows"].as_array().unwrap().iter().find(|x| x["page"]["title"] == title).unwrap()["values"]["Status"]["colors"].clone();
+    assert_eq!((color("Apollo"), color("Other")), (json!({"In progress": "pink"}), Value::Null), "other spaces have their own");
+    let (_, keys) = app.get(&owner, "/spaces/PRJ/properties").await;
+    let status = keys.as_array().unwrap().iter().find(|k| k["key"] == "Status").unwrap();
+    assert_eq!(status["colors"]["Done"], "purple");
+    assert_eq!(app.put(&editor, path, paint("Done", json!(null))).await.0, 200);
+    assert!(values("Cassini").await.0.get("colors").is_none());
+
+    // renaming: refused for readers and bad names
+    let rename = |property: &str, value: &str, to: Value| json!({"property": property, "value": value, "to": to});
+    assert_eq!(app.post(&viewer, path, rename("Status", "Done", json!("Ready"))).await.0, 403);
+    for bad in [json!(" "), json!("x".repeat(201))] {
+        assert_eq!(app.post(&editor, path, rename("Status", "Done", bad)).await.0, 400);
+    }
+    assert_eq!(app.post(&editor, path, rename("Gas", "CO", json!("CO, CO2"))).await.0, 400, "a comma would make two");
+    let mut painted = rename("Status", "Done", json!("Ready"));
+    painted["color"] = json!("crimson");
+    assert_eq!(app.post(&editor, path, painted).await.0, 400);
+    assert_eq!(values("Cassini").await.0["value"], "Done", "nothing was changed");
+
+    // on the pages the caller may edit, in this space, in this property; the colour goes along
+    let (st, r) = app.post(&editor, path, rename("status", "in progress", json!("Doing,  now"))).await;
+    assert_eq!((st, r), (200, json!({"changed": 2, "kept": 2})));
+    for title in ["Apollo", "Borealis"] {
+        let (status, _, note) = values(title).await;
+        assert_eq!((&status["value"], &status["colors"], &note), (&json!("Doing, now"), &json!({"Doing, now": "pink"}), &json!("In progress")), "{title}");
+    }
+    for title in ["Locked", "Secret", "Old", "Other"] {
+        assert_eq!(values(title).await.0["value"], "In progress", "{title}");
+    }
+    let mut painted = rename("Status", "Done", json!("Ready"));
+    painted["color"] = json!("green");
+    app.post(&editor, path, painted).await;
+    assert_eq!(values("Cassini").await.0["colors"], json!({"Ready": "green"}));
+
+    // and back: not the colour it had before
+    app.put(&editor, path, paint("Ready", json!("orange"))).await;
+    app.post(&editor, path, rename("Status", "Ready", json!("Done"))).await;
+    app.put(&editor, path, paint("Done", json!("blue"))).await;
+    app.post(&editor, path, rename("Status", "Done", json!("Ready"))).await;
+    assert_eq!(values("Cassini").await.0["colors"], json!({"Ready": "blue"}));
+    app.put(&editor, path, paint("Ready", json!("green"))).await;
+    app.put(&editor, path, paint("Done", json!(null))).await;
+
+    // an empty column of a board can ask for the colour of its value
+    let (_, r) = app.get(&owner, &format!("{path}?property=Status&also=Done,Doing")).await;
+    assert!(r.as_array().unwrap().iter().all(|o| o["pages"] != 0), "no colour was chosen for these: {r}");
+    app.put(&editor, path, paint("Later", json!("brown"))).await;
+    let (_, r) = app.get(&owner, &format!("{path}?property=Status&also=%20Later,Ready")).await;
+    let later: Vec<&Value> = r.as_array().unwrap().iter().filter(|o| o["pages"] == 0).collect();
+    assert_eq!(later, [&json!({"value": "Later", "color": "brown", "pages": 0, "editable": 0})]);
+
+    // the name of the property is checked here too
+    for bad in ["", &"x".repeat(101)] {
+        assert_eq!(app.post(&editor, path, rename(bad, "CO", json!("H2"))).await.0, 400);
+    }
+
+    // to a value in use: both become one, no label twice, and it keeps its own colour or none
+    app.put(&editor, path, json!({"property": "Gas", "value": "O2", "color": "brown"})).await;
+    app.put(&editor, path, json!({"property": "Gas", "value": "H2", "color": null})).await;
+    let (_, r) = app.post(&owner, path, rename("Gas", "O2", json!("O2"))).await;
+    assert_eq!(r["changed"], 2);
+    app.put(&editor, path, json!({"property": "Gas", "value": "CO", "color": "yellow"})).await;
+    let (_, r) = app.post(&editor, path, rename("Gas", "co", json!("H2"))).await;
+    assert_eq!(r, json!({"changed": 2, "kept": 2}));
+    assert_eq!(values("Apollo").await.1["value"], json!(["H2"]));
+    let (_, gas, _) = values("Borealis").await;
+    assert_eq!((&gas["value"], &gas["colors"]), (&json!(["H2", "O2"]), &json!({"O2": "brown"})), "H2 doesn't get the yellow of CO");
+
+    // removing
+    assert_eq!(app.post(&viewer, path, rename("Gas", "H2", json!(null))).await.0, 403);
+    let (_, r) = app.post(&editor, path, rename("Gas", "H2", json!(null))).await;
+    assert_eq!(r, json!({"changed": 2, "kept": 0}));
+    assert_eq!((values("Apollo").await.1["value"].clone(), values("Borealis").await.1["value"].clone()), (json!(null), json!(["O2"])));
+    let (_, r) = app.get(&owner, "/reports/properties?spaces=PRJ&where=Gas%20%3D%20O2").await;
+    assert_eq!(r["rows"].as_array().unwrap().len(), 2, "the text for filters follows: {r}");
+
+    // a copy of the space has the colours too
+    let (st, r) = app.post(&owner, "/spaces/PRJ/copy", json!({"key": "COPY", "name": "Copy"})).await;
+    assert!(st < 300, "{r}");
+    let (_, r) = app.get(&owner, "/spaces/COPY/properties/options?property=Status").await;
+    assert!(r.as_array().unwrap().contains(&json!({"value": "Ready", "color": "green", "pages": 1, "editable": 1})), "{r}");
+    let (_, r) = app.get(&owner, "/spaces/COPY/properties/options?property=Status&also=Later").await;
+    assert!(!r.to_string().contains("Later"), "only of values its pages have: {r}");
 }
