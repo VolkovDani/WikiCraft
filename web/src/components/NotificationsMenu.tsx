@@ -27,7 +27,7 @@ function describe(n: Notification): string {
     case 'page_mention':
       return t('{who} mentioned you in {pageTitle}', { who, pageTitle: n.pageTitle })
     case 'like':
-      return `${who} liked ${n.pageTitle}`
+      return t('{who} liked “{title}”', { who, title: n.pageTitle })
     case 'access_request':
       return t('{who} asked for access to {pageTitle}', { who, pageTitle: n.pageTitle })
     case 'access_granted':
@@ -35,9 +35,9 @@ function describe(n: Notification): string {
     case 'verification_request':
       return t('{who} asked you to review and verify {pageTitle}', { who, pageTitle: n.pageTitle })
     case 'page_created':
-      return `${who} created ${n.pageTitle}`
+      return t('{who} created “{title}”', { who, title: n.pageTitle })
     case 'page_updated':
-      return `${who} updated ${n.pageTitle}${n.data.version ? ` (v${n.data.version})` : ''}`
+      return t('{who} updated “{title}”', { who, title: n.pageTitle }) + (n.data.version ? ` (v${n.data.version})` : '')
     case 'task_due':
       return t('Your task is due: “{value}” on {pageTitle}', { value: n.data.text ?? '', pageTitle: n.pageTitle })
     case 'space_owner':
