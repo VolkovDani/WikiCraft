@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react'
 import { createPortal } from 'react-dom'
 import { Link } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
-import { Maximize2, X } from 'lucide-react'
+import { AppWindow, Maximize2, PanelRight, X } from 'lucide-react'
 import { t } from '../i18n'
 import { api, type Page } from '../api'
 import { IncludedContent, withoutComments } from '../editor/nodes'
@@ -15,9 +15,9 @@ const nothing = () => {}
 /** Closes the preview that is open: a page can have several reports, but there is room for one. */
 let closeOther: (() => void) | null = null
 
-/** A page beside the one it was opened from: its text to read, its properties to change. The page
- *  around stays usable, so the next row can be opened without closing this one. */
-export default function PagePreview({ pageId, title, onClose }: { pageId: string; title: string; onClose: () => void }) {
+/** A page over the one it was opened from: its text to read, its properties to change. At the side,
+ *  the page around stays usable, so the next row can be opened without closing this one. */
+export default function PagePreview({ pageId, title, center, onCenter, onClose }: { pageId: string; title: string; center: boolean; onCenter: (center: boolean) => void; onClose: () => void }) {
   const q = useQuery({ queryKey: ['page', pageId], queryFn: () => api.get<Page>(`/pages/${pageId}`), retry: false })
   const box = useRef<HTMLElement>(null)
   const page = q.data
@@ -47,10 +47,16 @@ export default function PagePreview({ pageId, title, onClose }: { pageId: string
       document.removeEventListener('keydown', key)
     }
   }, [])
+  const move = center ? t('Show beside the page') : t('Show in the centre')
+  // the same element at both places: what is being typed stays
   return createPortal(
-    <aside ref={box} className="page-preview" tabIndex={-1} aria-label={t('Preview of “{title}”', { title: page?.title ?? title })} onMouseDown={(e) => e.stopPropagation()}>
+    <>
+    {center && <div className="page-preview-back" onMouseDown={(e) => { e.preventDefault(); onClose() }} />}
+    <aside ref={box} className="page-preview" data-center={center || undefined} role={center ? 'dialog' : undefined} aria-modal={center || undefined} tabIndex={-1} aria-label={t('Preview of “{title}”', { title: page?.title ?? title })} onMouseDown={(e) => e.stopPropagation()}>
       <header>
-        <Link className="btn btn-ghost btn-sm" to={`/pages/${pageId}`}><Maximize2 size={14} aria-hidden="true" /> {t('Open page')}</Link>
+        <Link className="btn btn-ghost btn-sm" to={`/pages/${pageId}`} onClick={(e) => e.stopPropagation() /* the editor would follow it in this tab */}><Maximize2 size={14} aria-hidden="true" /> {t('Open page')}</Link>
+        <span className="spacer" />
+        <button className="icon-btn" title={move} aria-label={move} onClick={() => onCenter(!center)}>{center ? <PanelRight size={16} /> : <AppWindow size={16} />}</button>
         <button className="icon-btn" title={t('Close')} aria-label={t('Close')} onClick={onClose}><X size={16} /></button>
       </header>
       <div className="page-preview-body" key={pageId}>
@@ -62,7 +68,8 @@ export default function PagePreview({ pageId, title, onClose }: { pageId: string
           </>
         )}
       </div>
-    </aside>,
+    </aside>
+    </>,
     document.body,
   )
 }

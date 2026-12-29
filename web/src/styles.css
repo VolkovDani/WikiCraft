@@ -513,7 +513,7 @@ button.menu-item { width: 100%; border: 0; background: none; font: inherit; colo
 
 /* print / PDF: only the page itself */
 @media print {
-  .topbar, .sidebar, .sidebar-resize, .page-header, .side-panel, .labels, .bubble, .table-scrollbar, .page-preview, .preview-btn { display: none !important; }
+  .topbar, .sidebar, .sidebar-resize, .page-header, .side-panel, .labels, .bubble, .table-scrollbar, .page-preview, .page-preview-back, .preview-btn { display: none !important; }
   .shell { display: block; height: auto; }
   .main { overflow: visible; }
   .with-panel { display: block; }
@@ -1078,6 +1078,8 @@ button.page-prop-key-btn:hover, button.page-prop-key-btn:focus-visible { backgro
 @media (hover: none) { .preview-btn { opacity: 1; } }
 @media (max-width: 800px) { .preview-btn { display: none; } .page-preview { width: 92vw !important; } }
 .page-preview { position: fixed; top: 48px; bottom: 0; inset-inline-end: 0; width: min(680px, 48vw); z-index: 40; display: flex; flex-direction: column; background: var(--bg); border-inline-start: 1px solid var(--border); box-shadow: var(--shadow); outline: none; }
+.page-preview[data-center] { top: 6vh; bottom: 6vh; inset-inline: 0; margin-inline: auto; width: min(860px, 92vw); z-index: 42; border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
+.page-preview-back { position: fixed; inset: 0; z-index: 41; background: rgb(0 0 0 / .35); }
 .page-preview > header { display: flex; justify-content: space-between; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--border); }
 .page-preview-body { overflow-y: auto; padding: 18px 28px 40px; }
 .page-preview-body > h2 { display: flex; align-items: center; gap: 10px; margin: 0 0 14px; font-size: 24px; line-height: 1.25; }
