@@ -3,15 +3,15 @@
 // macros keep the placeholder view.
 
 import { t as tr } from '../i18n'
-import { useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate } from 'react-router-dom'
 import { createPortal } from 'react-dom'
-import { ArrowLeft, ArrowUpDown, CalendarRange, CheckSquare, ChevronRight, CircleDot, Clock, Columns3, Download, ExternalLink, Eye, EyeOff, FilePlus2, FileText, GripVertical, List, ListFilter, ListTree, Milestone, MoreHorizontal, Paperclip, Pencil, Plus, Puzzle, Search, SlidersHorizontal, Table2, Tag, Trash2, X } from 'lucide-react'
+import { ArrowLeft, ArrowUpDown, CalendarRange, CheckSquare, ChevronRight, CircleDot, Clock, Columns3, Download, ExternalLink, Eye, EyeOff, FilePlus2, FileText, GripVertical, List, ListFilter, ListTree, Milestone, MoreHorizontal, PanelRight, Paperclip, Pencil, Plus, Puzzle, Search, SlidersHorizontal, Table2, Tag, Trash2, X } from 'lucide-react'
 import TemplatePicker from '../components/TemplatePicker'
 import { useToast } from '../ui'
 import { api, formatBytes, formatDate, formatDateOnly, type Attachment, type Page, type PageProperty, type PropertyData, type PropertyType } from '../api'
-import { PropertyValue, ValueInput } from '../components/PageProperties'
+import { changeProperties, PropertyValue, ValueInput } from '../components/PageProperties'
 import { LineIcon, parseSymbol } from '../icons'
 import { TableScrollbar } from './TableScrollbar'
 
@@ -217,24 +217,9 @@ function withColumn(columns: BoardColumn[], column: BoardColumn) {
 /** The type the pages of a report give a property. */
 const typeOf = (rows: ReportRow[], col: string) => rows.map((r) => find(r.values, col)?.type).find(Boolean)
 
-/** What is being saved, by page. */
-const saving = new Map<string, Promise<void>>()
-
-/** Sets one property of a page; its others stay as they are. One after the other for each page:
- *  all its properties are saved together, and a second change would undo the first. */
-function setProperty(id: string, key: string, type: PropertyType, value: PropertyData) {
-  const set = async () => {
-    const { properties } = await api.get<{ properties: PageProperty[] }>(`/pages/${id}/properties`)
-    const next = properties.map((p) => ({ key: p.key, type: p.type, value: same(p.key, key) ? value : p.value }))
-    if (!next.some((p) => same(p.key, key))) next.push({ key, type, value })
-    await api.put(`/pages/${id}/properties`, { properties: next })
-  }
-  const done = (saving.get(id) ?? Promise.resolve()).catch(() => {}).then(set)
-  saving.set(id, done)
-  const forget = () => { if (saving.get(id) === done) saving.delete(id) }
-  done.then(forget, forget)
-  return done
-}
+/** Sets one property of a page; its others stay as they are. */
+const setProperty = (id: string, key: string, type: PropertyType, value: PropertyData) => changeProperties(id, (now) =>
+  now.some((p) => same(p.key, key)) ? now.map((p) => (same(p.key, key) ? { ...p, value } : p)) : [...now, { key, type, value }])
 
 /** Adds a page below `under`. A report lists only pages with properties, so it gets some, if empty. */
 async function addPage(under: Page, title: string, properties: { key: string; type: PropertyType; value: PropertyData }[]) {
@@ -330,7 +315,7 @@ function WideTable({ columns, children }: { columns: number; children: React.Rea
 /** A properties report as a board: a column for each value of the property `group`. Moving a
  *  card to another column gives its page that value. `first` orders the columns and can give
  *  them a colour (`Done:green`). */
-function PropertiesBoard({ rows, group, first, hidden, hideEmpty, fields, colors, addUnder, onColumns, queryKey }: { rows: ReportRow[]; group: string; first: string[]; hidden: string[]; hideEmpty: boolean; fields: string[]; colors: LabelColors; addUnder?: Page; onColumns?: (columns: BoardColumn[]) => void; queryKey: unknown[] }) {
+function PropertiesBoard({ rows, group, first, hidden, hideEmpty, fields, colors, addUnder, onColumns, onPreview, queryKey }: { rows: ReportRow[]; group: string; first: string[]; hidden: string[]; hideEmpty: boolean; fields: string[]; colors: LabelColors; addUnder?: Page; onColumns?: (columns: BoardColumn[]) => void; onPreview: (page: ReportRow['page']) => void; queryKey: unknown[] }) {
   const qc = useQueryClient()
   const toast = useToast()
   const [over, setOver] = useState<string | null>(null)
@@ -411,6 +396,7 @@ function PropertiesBoard({ rows, group, first, hidden, hideEmpty, fields, colors
                   {parseSymbol(r.page.icon) ? <LineIcon group="symbols" name={parseSymbol(r.page.icon)!.name} size={15} /> : <FileText size={15} aria-hidden="true" />}
                   <span>{r.page.title}</span>
                 </Link>
+                <PreviewButton page={r.page} onOpen={onPreview} />
                 {fields.filter((f) => !same(f, group) && find(r.properties, f)).map((f) => (
                   <div key={f} className="board-field" title={f} aria-label={`${f}: ${find(r.properties, f)}`} role="group"><ReportValue row={r} col={f} list={lists.has(f)} short colors={colors} /></div>
                 ))}
@@ -434,6 +420,14 @@ function PropertiesBoard({ rows, group, first, hidden, hideEmpty, fields, colors
       })}
     </div>
   )
+}
+
+// not at once: it shows pages, which have reports
+const PagePreview = lazy(() => import('../components/PagePreview'))
+
+/** Opens the page of a row or card beside this one. */
+function PreviewButton({ page, onOpen }: { page: ReportRow['page']; onOpen: (page: ReportRow['page']) => void }) {
+  return <button className="preview-btn" title={tr('Open beside this page')} aria-label={tr('Open “{title}” beside this page', { title: page.title })} onClick={() => onOpen(page)}><PanelRight size={14} aria-hidden="true" /></button>
 }
 
 /** Changes a property in the cell of a report. Enter, Tab and a click elsewhere save, Escape
@@ -533,7 +527,7 @@ function keepSelection(cell: HTMLElement | null) {
 
 /** A properties report as a table. With a `group` it has a section for each value, which folds;
  *  what a reader folds is remembered in the browser under `memory`. */
-function PropertiesTable({ rows, columns, title, group, groups, colors, memory, addUnder }: { rows: ReportRow[]; columns: string[]; title: string; group: string; groups: ReturnType<typeof groupRows>; colors: LabelColors; memory?: string; addUnder?: Page }) {
+function PropertiesTable({ rows, columns, title, group, groups, colors, memory, addUnder, onPreview }: { rows: ReportRow[]; columns: string[]; title: string; group: string; groups: ReturnType<typeof groupRows>; colors: LabelColors; memory?: string; addUnder?: Page; onPreview: (page: ReportRow['page']) => void }) {
   const qc = useQueryClient()
   const toast = useToast()
   const [editing, setEditing] = useState<{ row: ReportRow; col: string; cell: HTMLElement } | null>(null)
@@ -607,7 +601,7 @@ function PropertiesTable({ rows, columns, title, group, groups, colors, memory, 
   )
   const line = (r: ReportRow) => (
     <tr key={r.page.id} className="table-row">
-      <td><Link to={`/pages/${r.page.id}`}>{r.page.title}</Link></td>
+      <td className="cell-title" ref={keepSelection}><Link to={`/pages/${r.page.id}`}>{r.page.title}</Link><PreviewButton page={r.page} onOpen={onPreview} /></td>
       {columns.map((c) => !editable(r, c) ? <td key={c}><ReportValue row={r} col={c} list={lists.has(c)} colors={colors} /></td> : (
         <td
           key={c}
@@ -721,6 +715,14 @@ function PropertiesReport({ id, params, page, onParams }: { id?: string; params:
   const parent = params.parent === '@self' ? page?.id : undefined
   const enabled = params.parent === '@self' ? !!parent : spec.labels.length > 0 || !!where || spec.spaces.length > 0
   const [menu, setMenu] = useState<'' | 'add' | 'settings'>('')
+  const [preview, setPreviewed] = useState<ReportRow['page'] | null>(null)
+  const opener = useRef<Element | null>(null)
+  const setPreview = (page: ReportRow['page']) => { opener.current = document.activeElement; setPreviewed(page) }
+  const closePreview = () => {
+    // back to the row, when the keyboard was in the preview
+    if (!document.activeElement || document.activeElement === document.body || document.activeElement.closest('.page-preview')) (opener.current as HTMLElement | null)?.focus({ preventScroll: true })
+    setPreviewed(null)
+  }
   const queryKey = ['report-props', spec.labels, spec.spaces, where, parent, max]
   const q = useQuery({
     queryKey,
@@ -836,6 +838,7 @@ function PropertiesReport({ id, params, page, onParams }: { id?: string; params:
           colors={colors}
           addUnder={onParams && parent ? page : undefined}
           onColumns={onParams ? (c) => change({ groupValues: columnParam(c) }) : undefined}
+          onPreview={setPreview}
           queryKey={queryKey}
         />
       ) : group && !groups.length ? (
@@ -851,8 +854,10 @@ function PropertiesReport({ id, params, page, onParams }: { id?: string; params:
           colors={colors}
           memory={id && `wc-closed-${id}-${viewName(view)}`}
           addUnder={onParams && parent ? page : undefined}
+          onPreview={setPreview}
         />
       )}
+      {preview && <Suspense fallback={null}><PagePreview pageId={preview.id} title={preview.title} onClose={closePreview} /></Suspense>}
     </>
   )
 }

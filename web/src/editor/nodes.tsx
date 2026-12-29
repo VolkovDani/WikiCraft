@@ -594,12 +594,12 @@ function firstParagraph(doc: PmNode): PmNode | null {
 }
 
 /** Content shown inside another page: the other page's comments stay on that page. */
-function withoutComments(n: PmNode): PmNode {
+export function withoutComments(n: PmNode): PmNode {
   return { ...n, marks: n.marks?.filter((m) => m.type !== 'comment'), content: n.content?.map(withoutComments) }
 }
 
 /** Another page's content, read-only, with the same blocks and macros as the page itself. */
-function IncludedContent({ pageId, doc, chain }: { pageId: string; doc: PmNode; chain: string[] }) {
+export function IncludedContent({ pageId, doc, chain }: { pageId: string; doc: PmNode; chain: string[] }) {
   const json = JSON.stringify(doc)
   const editor = useEditor(
     {

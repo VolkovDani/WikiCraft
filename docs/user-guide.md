@@ -170,6 +170,9 @@ used before or enter one. `Enter` or a click elsewhere saves, `Esc` leaves it as
 the page with the report, *New page* at the end of the table, or of a group, adds a page when the
 report shows the pages below this one.
 
+The button that appears beside the name of a row or card opens its page **beside this one**, to read it and
+change its properties without leaving the table. `Esc` closes it.
+
 The **+** next to the name adds
 another view of the same pages, a table or a board, as a tab. Which tab is open is remembered for
 each reader; exports contain the first one as a table, in its groups and sort order.

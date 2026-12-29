@@ -98,6 +98,26 @@ export function PropertyValue({ prop }: { prop: Pick<PageProperty, 'type' | 'val
 
 type Draft = { key: string; type: PropertyType; value: PropertyData; label: string | null }
 
+type Saved = Pick<PageProperty, 'key' | 'type' | 'value'>
+
+/** What is being saved, by page. */
+const saving = new Map<string, Promise<unknown>>()
+
+/** Changes properties of a page. They are saved all together, so this starts from what they are
+ *  now, and one change follows the other: else one would undo another, made in a table or by a
+ *  colleague. */
+export function changeProperties(id: string, change: (now: Saved[]) => Saved[]) {
+  const set = async () => {
+    const { properties } = await api.get<{ properties: PageProperty[] }>(`/pages/${id}/properties`)
+    return api.put<{ properties: PageProperty[] }>(`/pages/${id}/properties`, { properties: change(properties.map(({ key, type, value }) => ({ key, type, value }))) })
+  }
+  const done = (saving.get(id) ?? Promise.resolve()).catch(() => {}).then(set)
+  saving.set(id, done)
+  const forget = () => { if (saving.get(id) === done) saving.delete(id) }
+  done.then(forget, forget)
+  return done
+}
+
 /** Typed key/value fields above the page body; editors add, change and remove them. */
 export function PageProperties({ page, canEdit, adding, onAddingDone }: { page: Page; canEdit: boolean; adding: boolean; onAddingDone: () => void }) {
   const qc = useQueryClient()
@@ -118,10 +138,14 @@ export function PageProperties({ page, canEdit, adding, onAddingDone }: { page: 
   })
   if (!props.length && editing === null) return null
 
-  const save = async (next: Draft[]) => {
+  /** Puts `next` in the place of the property `old`, or at the end; without it, `old` goes. */
+  const save = async (old: string | null, next?: Draft) => {
+    const is = (p: Saved, key?: string | null) => p.key.toLowerCase() === key?.toLowerCase()
+    const added = next && { key: next.key, type: next.type, value: next.value }
     try {
-      const r = await api.put<{ properties: PageProperty[] }>(`/pages/${page.id}/properties`, {
-        properties: next.map((p) => ({ key: p.key, type: p.type, value: p.value })),
+      const r = await changeProperties(page.id, (now) => {
+        if (added && now.some((p) => is(p, old))) return now.map((p) => (is(p, old) ? added : p))
+        return [...now.filter((p) => !is(p, old) && !is(p, added?.key)), ...(added ? [added] : [])]
       })
       qc.setQueryData(['page', page.id], (old: Page | undefined) => (old ? { ...old, properties: r.properties } : old))
       qc.invalidateQueries({ queryKey: ['space-properties', page.spaceKey] })
@@ -133,7 +157,6 @@ export function PageProperties({ page, canEdit, adding, onAddingDone }: { page: 
       return false
     }
   }
-  const asDrafts = (): Draft[] => props.map((p) => ({ key: p.key, type: p.type, value: p.value, label: p.label }))
 
   return (
     <div className="page-props" role="table" aria-label={tr('Page properties')}>
@@ -145,8 +168,8 @@ export function PageProperties({ page, canEdit, adding, onAddingDone }: { page: 
             uses={uses.data ?? []}
             taken={props.filter((_, j) => j !== i).map((p) => p.key.toLowerCase())}
             onCancel={() => setEditing(null)}
-            onSave={(d) => save(asDrafts().map((x, j) => (j === i ? d : x)))}
-            onRemove={() => save(asDrafts().filter((_, j) => j !== i))}
+            onSave={(d) => save(pr.key, d)}
+            onRemove={() => save(pr.key)}
           />
         ) : (
           <div className="page-prop" role="row" key={pr.key}>
@@ -176,7 +199,7 @@ export function PageProperties({ page, canEdit, adding, onAddingDone }: { page: 
           uses={uses.data ?? []}
           taken={props.map((p) => p.key.toLowerCase())}
           onCancel={() => setEditing(null)}
-          onSave={(d) => save([...asDrafts(), d])}
+          onSave={(d) => save(null, d)}
         />
       )}
       {canEdit && editing === null && (
