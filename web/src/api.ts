@@ -282,10 +282,12 @@ export type PropertyData = string | number | string[] | null
 export interface PageProperty {
   key: string
   type: PropertyType
-  /** text, select, url and date strings, numbers, user and page ids, the labels of a multi-select; null = empty */
+  /** text, select, url and date strings, numbers, user and page ids, the labels of a multi-select, the ids of several persons; null = empty */
   value: PropertyData
   /** the person's name or the linked page's title (null when gone or not visible) */
   label: string | null
+  /** the name of each person when there are several (null: gone) */
+  people?: (string | null)[]
 }
 
 export interface InlineComment {

@@ -903,8 +903,11 @@ impl<'a> Sql<'a> {
                         self.bind(vs.clone());
                         // one of a multi-select's labels (they have no commas)
                         self.push(") OR (pp.kind = 'multiselect' AND string_to_array(lower(pp.text_value), ', ') && ");
+                        self.bind(vs.clone());
+                        // one of several persons (a name can have a comma)
+                        self.push(") OR (pp.kind = 'user' AND jsonb_typeof(pp.value) = 'array' AND EXISTS (SELECT 1 FROM users pu WHERE pp.value ? pu.id::text AND lower(pu.name) = ANY(");
                         self.bind(vs);
-                        self.push("))");
+                        self.push("))))");
                     }
                 }
                 self.push(")");

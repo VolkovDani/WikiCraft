@@ -43,6 +43,18 @@ function labelsOf(v: PropertyData) {
   return all.filter((l, i) => all.findIndex((x) => x.toLowerCase() === l.toLowerCase()) === i)
 }
 
+interface Person {
+  id: string
+  /** null: gone */
+  name: string | null
+}
+
+/** The people in a person property: its value is one id, or a list of them. */
+function peopleOf({ value, label, people }: Pick<PageProperty, 'value' | 'label' | 'people'>): Person[] {
+  if (Array.isArray(value)) return value.map((id, i) => ({ id, name: people?.[i] ?? null }))
+  return value ? [{ id: String(value), name: label }] : []
+}
+
 function shortUrl(u: string) {
   try {
     const url = new URL(u)
@@ -56,7 +68,7 @@ function shortUrl(u: string) {
 }
 
 /** A property's value, read-only. */
-export function PropertyValue({ prop }: { prop: Pick<PageProperty, 'type' | 'value' | 'label'> }) {
+export function PropertyValue({ prop }: { prop: Pick<PageProperty, 'type' | 'value' | 'label' | 'people'> }) {
   const v = prop.value
   if (v === null || v === undefined || v === '') return <span className="faint">{tr('Empty')}</span>
   switch (prop.type) {
@@ -70,12 +82,16 @@ export function PropertyValue({ prop }: { prop: Pick<PageProperty, 'type' | 'val
       return <time dateTime={String(v)}>{formatDateOnly(String(v))}</time>
     }
     case 'user':
-      return prop.label ? (
-        <Link to={`/people/${v}`} className="prop-person">
-          <Avatar name={prop.label} id={String(v)} size={18} /> {prop.label}
-        </Link>
-      ) : (
-        <span className="faint">{tr('Unknown person')}</span>
+      return (
+        <span className="prop-people">
+          {peopleOf(prop).map(({ id, name }) => name ? (
+            <Link key={id} to={`/people/${id}`} className="prop-person">
+              <Avatar name={name} id={id} size={18} /> {name}
+            </Link>
+          ) : (
+            <span key={id} className="faint">{tr('Unknown person')}</span>
+          ))}
+        </span>
       )
     case 'url':
       return (
@@ -298,7 +314,7 @@ function PropertyEditor({
         </select>
       </div>
       <div style={{ marginTop: 6 }}>
-        <ValueInput type={type} value={value} label={label} suggestions={use?.values ?? []} onChange={(v, l) => { setValue(v); setLabel(l ?? null) }} />
+        <ValueInput type={type} value={value} label={label} people={initial?.people} suggestions={use?.values ?? []} onChange={(v, l) => { setValue(v); setLabel(l ?? null) }} />
       </div>
       {duplicate && <div className="small" style={{ color: 'var(--danger)', marginTop: 4 }}>{tr('This page already has a property with that name.')}</div>}
       <div className="row" style={{ gap: 6, marginTop: 8 }}>
@@ -320,6 +336,7 @@ export function ValueInput({
   type,
   value,
   label,
+  people,
   suggestions,
   onChange,
   onPick,
@@ -328,6 +345,8 @@ export function ValueInput({
   type: PropertyType
   value: PropertyData
   label: string | null
+  /** the names of several persons, at first */
+  people?: PageProperty['people']
   suggestions: string[]
   onChange: (v: PropertyData, label?: string | null) => void
   onPick?: (v: PropertyData) => void
@@ -359,9 +378,9 @@ export function ValueInput({
     case 'multiselect':
       return <LabelsInput value={value} suggestions={suggestions} onChange={onChange} colorOf={colorOf} />
     case 'user':
-      return <Picker kind="user" value={str} label={label} onChange={(v, l) => (v && onPick ? onPick(v) : onChange(v, l))} />
+      return <PeopleInput initial={peopleOf({ value, label, people })} onChange={onChange} />
     case 'page':
-      return <Picker kind="page" value={str} label={label} onChange={(v, l) => (v && onPick ? onPick(v) : onChange(v, l))} />
+      return <PagePicker value={str} label={label} onChange={(v, l) => (v && onPick ? onPick(v) : onChange(v, l))} />
     default:
       return <textarea className="input" rows={2} aria-label={tr('Value')} maxLength={5000} value={str} onChange={(e) => onChange(e.target.value)} />
   }
@@ -420,22 +439,82 @@ function LabelsInput({ value, suggestions, onChange, colorOf }: { value: Propert
   )
 }
 
-/** Search people or pages; shows the pick with a way to clear it. */
-function Picker({ kind, value, label, onChange }: { kind: 'user' | 'page'; value: string; label: string | null; onChange: (v: string | null, label?: string | null) => void }) {
+/** The people of a person property: a click on somebody found adds them. */
+function PeopleInput({ initial, onChange }: { initial: Person[]; onChange: (v: PropertyData, label?: string | null) => void }) {
+  const [people, setPeople] = useState(initial)
+  const [q, setQ] = useState('')
+  const input = useRef<HTMLInputElement>(null)
+  const found = useQuery({
+    queryKey: ['prop-pick', 'user', q],
+    queryFn: () => api.get<{ id: string; name: string }[]>(`/users?q=${encodeURIComponent(q)}`),
+    enabled: !!q.trim(),
+  })
+  const change = (next: Person[]) => {
+    setPeople(next)
+    setQ('')
+    // one person is stored as before there could be several
+    onChange(next.length > 1 ? next.map((p) => p.id) : next[0]?.id ?? null, next.length === 1 ? next[0].name : null)
+    input.current?.focus()
+  }
+  const offered = q.trim() ? (found.data ?? []).filter((h) => !people.some((p) => p.id === h.id)).slice(0, 8) : []
+  return (
+    <div>
+      <div className="prop-labels" onClick={(e) => e.target === e.currentTarget && input.current?.focus()}>
+        {people.map((p) => {
+          const name = p.name ?? tr('Unknown person')
+          return (
+            <span key={p.id} className="prop-chip prop-person">
+              <Avatar name={name} id={p.id} size={16} /> {name}
+              <button type="button" className="prop-chip-x" aria-label={tr('Remove {name}', { name })} onClick={() => change(people.filter((x) => x.id !== p.id))}><X size={12} /></button>
+            </span>
+          )
+        })}
+        <input
+          ref={input}
+          aria-label={tr('Search people')}
+          placeholder={people.length ? undefined : tr('Search people')}
+          value={q}
+          onChange={(e) => setQ(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && q.trim()) {
+              e.stopPropagation() // the next Enter saves
+              if (e.nativeEvent.isComposing) return
+              e.preventDefault()
+              // the first one found
+              if (offered[0]) change([...people, offered[0]])
+            } else if (e.key === 'Backspace' && !q && people.length) {
+              change(people.slice(0, -1))
+            }
+          }}
+        />
+      </div>
+      {offered.length > 0 && (
+        <div className="list-plain" role="listbox" aria-label={tr('People')} style={{ marginTop: 4, maxHeight: 220, overflow: 'auto' }}>
+          {offered.map((h) => (
+            <button key={h.id} type="button" role="option" aria-selected={false} className="menu-item" style={{ width: '100%' }} onClick={() => change([...people, h])}>
+              <Avatar name={h.name} id={h.id} size={18} />
+              <span>{h.name}</span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+/** Searches pages; shows the pick with a way to clear it. */
+function PagePicker({ value, label, onChange }: { value: string; label: string | null; onChange: (v: string | null, label?: string | null) => void }) {
   const [q, setQ] = useState('')
   const hits = useQuery({
-    queryKey: ['prop-pick', kind, q],
-    queryFn: async () =>
-      kind === 'user'
-        ? (await api.get<{ id: string; name: string }[]>(`/users?q=${encodeURIComponent(q)}`)).map((u) => ({ id: u.id, name: u.name, detail: '' }))
-        : (await api.get<SearchHit[]>(`/search?q=${encodeURIComponent(q)}&limit=8`)).map((h) => ({ id: h.pageId, name: h.title, detail: h.spaceName })),
-    enabled: q.trim().length > (kind === 'page' ? 1 : 0),
+    queryKey: ['prop-pick', 'page', q],
+    queryFn: () => api.get<SearchHit[]>(`/search?q=${encodeURIComponent(q)}&limit=8`),
+    enabled: q.trim().length > 1,
   })
   if (value) {
     return (
       <div className="row" style={{ gap: 6 }}>
-        <PropertyValue prop={{ type: kind, value, label }} />
-        <button type="button" className="icon-btn" title={kind === 'user' ? tr('Pick someone else') : tr('Pick another page')} onClick={() => onChange(null, null)}>
+        <PropertyValue prop={{ type: 'page', value, label }} />
+        <button type="button" className="icon-btn" title={tr('Pick another page')} onClick={() => onChange(null, null)}>
           <X size={13} />
         </button>
       </div>
@@ -443,20 +522,14 @@ function Picker({ kind, value, label, onChange }: { kind: 'user' | 'page'; value
   }
   return (
     <div>
-      <input
-        className="input"
-        aria-label={kind === 'user' ? tr('Search people') : tr('Search pages')}
-        placeholder={kind === 'user' ? tr('Search people') : tr('Search pages by title or text')}
-        value={q}
-        onChange={(e) => setQ(e.target.value)}
-      />
+      <input className="input" aria-label={tr('Search pages')} placeholder={tr('Search pages by title or text')} value={q} onChange={(e) => setQ(e.target.value)} />
       {(hits.data ?? []).length > 0 && (
         <div className="list-plain" role="listbox" style={{ marginTop: 4, maxHeight: 220, overflow: 'auto' }}>
           {hits.data!.slice(0, 8).map((h) => (
-            <button key={h.id} type="button" role="option" aria-selected={false} className="menu-item" style={{ width: '100%' }} onClick={() => onChange(h.id, h.name)}>
-              {kind === 'user' ? <Avatar name={h.name} id={h.id} size={18} /> : <FileText size={14} />}
-              <span>{h.name}</span>
-              {h.detail && <span className="faint small">{h.detail}</span>}
+            <button key={h.pageId} type="button" role="option" aria-selected={false} className="menu-item" style={{ width: '100%' }} onClick={() => onChange(h.pageId, h.title)}>
+              <FileText size={14} />
+              <span>{h.title}</span>
+              {h.spaceName && <span className="faint small">{h.spaceName}</span>}
             </button>
           ))}
         </div>
