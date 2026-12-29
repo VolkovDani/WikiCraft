@@ -3583,6 +3583,27 @@ test('main screens, admin pages and dialogs have no serious accessibility violat
   expect(problems.length, `accessibility violations:\n\n${problems.join('\n\n')}\n`).toBe(0)
 })
 
+test('the cells of a row in the tables of people end on one line', async ({ browser }) => {
+  const ctx = await browser.newContext({ storageState: ownerState })
+  const page = await ctx.newPage()
+  const uneven = () =>
+    page.locator('table.list tbody tr').evaluateAll((rows) =>
+      rows.filter((r) => new Set([...r.children].map((c) => Math.round(c.getBoundingClientRect().bottom))).size > 1).map((r) => r.textContent))
+  await page.goto('/spaces/PRODUCT/settings?tab=permissions')
+  await expect(page.locator('table.list tr', { hasText: OWNER.name })).toBeVisible()
+  expect.soft(await uneven()).toEqual([])
+  await page.goto('/admin/users')
+  await expect(page.locator('table.list tr', { hasText: OWNER.name })).toBeVisible()
+  expect.soft(await uneven()).toEqual([])
+  await page.goto('/admin/spaces')
+  const pick = page.getByLabel('Added to every new space')
+  await pick.selectOption({ label: OWNER.name })
+  await pick.locator('..').getByRole('button', { name: 'Add', exact: true }).click()
+  await expect(page.getByLabel(`Role of ${OWNER.name}`)).toBeVisible()
+  expect.soft(await uneven()).toEqual([])
+  await ctx.close()
+})
+
 test('German defaults to Du, with Sie available as a saved language', async ({ browser }) => {
   const ctx = await browser.newContext({ storageState: ownerState, locale: 'de-DE' })
   const page = await ctx.newPage()

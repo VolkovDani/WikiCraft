@@ -176,7 +176,7 @@ function NewSpaceDefaults() {
           <tbody>
             {grants.map((g, i) => (
               <tr key={g.subjectType + g.subjectId}>
-                <td className="row">{g.subjectType === 'group' && <Users size={15} />} {nameOf(g)}</td>
+                <td><div className="row">{g.subjectType === 'group' && <Users size={15} />} {nameOf(g)}</div></td>
                 <td style={{ width: 170 }}>
                   <select className="select" aria-label={t('Role of {nameOf}', { nameOf: nameOf(g) })} value={g.role} onChange={(e) => { setGrants(grants.map((x, j) => (j === i ? { ...x, role: e.target.value } : x))); setDirty(true) }}>
                     {ROLES.map((r) => <option key={r} value={r}>{spaceRoleName(r)}</option>)}
