@@ -174,7 +174,9 @@ report shows the pages below this one.
 The button that appears beside the name of a row or card opens its page **beside this one**, to read it and
 change its properties without leaving the table. `Esc` closes it. With *View settings → Open pages*, a click
 on the name itself opens the page there, or in a window **in the centre**. The choice belongs to the view. A button
-in the preview moves it to the other place. `Ctrl`+click on such a name opens the page in a new tab, and in a
+in the preview moves it to the other place. Drag the edge of the preview beside the page, or use the arrow
+keys on it, to make it wider or narrower. The width is remembered in your browser; a double click on the edge
+brings back the default. `Ctrl`+click on such a name opens the page in a new tab, and in a
 small window a click always opens the page itself.
 
 The **+** next to the name adds
