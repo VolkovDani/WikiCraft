@@ -759,6 +759,16 @@ function UsersAdmin() {
                 {u.status === 'placeholder' && (
                   <button className="btn btn-ghost small" title={tr('This imported author is someone who has an account: move their pages, comments and mentions to it')} onClick={() => setMerging(u)}>{tr('Merge into…')}</button>
                 )}
+                {u.status === 'invited' && (
+                  <button className="btn btn-ghost small" onClick={async () => {
+                    if (!confirm(tr('Cancel the invitation for {email}? The link stops working.', { email: u.email ?? u.name }))) return
+                    try {
+                      await api.del(`/users/${u.id}/invite`)
+                      toast(tr('Invitation cancelled'))
+                    } catch (e) { toast(e instanceof Error ? e.message : tr('Failed')) }
+                    qc.invalidateQueries({ queryKey: ['admin-users'] })
+                  }}>{tr('Cancel invitation')}</button>
+                )}
                 {u.role !== 'owner' && u.status === 'active' && (
                   <button className="btn btn-ghost small" title={tr('Reset two-factor authentication (e.g. lost phone); signs the person out')} onClick={async () => {
                     if (!confirm(tr('Reset two-factor authentication for {name}? They\'ll be signed out and can sign in with their password only.', { name: u.name }))) return

@@ -297,7 +297,7 @@ endpoints:
 | Sharing | `GET/POST /pages/{id}/share-links`, `DELETE /share-links/{id}`, public: `GET /public/{token}[/pages/{id}]`, `GET /public/{token}/attachments/{id}` |
 | Import / export | `POST /imports/confluence` (multipart `file`, `options`), `POST /imports/confluence/analyze`, `POST /imports/markdown`, `POST /imports/backup`, `POST /spaces/{key}/export {format: html\|markdown\|backup}`, `GET /jobs/{id}`, `GET /jobs/{id}/download` |
 | Account | `POST /auth/forgot`, `POST /auth/reset`, `GET /auth/invite`, `POST /auth/accept-invite`, `GET/PUT /me/preferences`, `PUT /me/profile` (incl. `language`), `GET /auth/providers` |
-| Admin | `GET/POST /users`, `POST /users/invite`, `PATCH /users/{id}`, `GET/POST /groups`, group members, `PUT /admin/workspace` (name, look, date format, time zone, default language), `GET /admin/audit`, `GET /admin/stats`, `POST /admin/reindex`, `GET/PUT /admin/settings`, `GET /admin/mail`, `POST /admin/mail/test`, webhooks (below) |
+| Admin | `GET/POST /users`, `POST /users/invite`, `DELETE /users/{id}/invite`, `PATCH /users/{id}`, `GET/POST /groups`, group members, `PUT /admin/workspace` (name, look, date format, time zone, default language), `GET /admin/audit`, `GET /admin/stats`, `POST /admin/reindex`, `GET/PUT /admin/settings`, `GET /admin/mail`, `POST /admin/mail/test`, webhooks (below) |
 
 ### Webhooks
 

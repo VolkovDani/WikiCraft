@@ -125,6 +125,7 @@ op("/me/profile", "put", "People", "Update your profile (fields left out stay; e
 op("/users", "get", "Users", "People in the workspace", res=resp(arr(S("User"))), query=[q("q", "name/e-mail filter"), q("include_placeholders", "include imported authors", boolean)])
 op("/users", "post", "Users", "Create a user with a password (admins)", req=body(obj({"email": txt, "name": txt, "password": txt, "role": txt})))
 op("/users/invite", "post", "Users", "Invite someone by e-mail (admins)", req=body(obj({"email": txt, "name": txt, "role": txt})), res=resp(obj({"id": uuid, "inviteUrl": txt, "emailed": boolean}), "201", "Created"))
+op("/users/{id}/invite", "delete", "Users", "Cancel an invitation that wasn't accepted yet; someone the wiki already names stays as a name without an account (admins)", res=NO)
 op("/users/{id}", "patch", "Users", "Update a user (self: name/password; admins: role/status)", req=body(obj({"name": txt, "role": txt, "status": txt, "password": txt})), res=NO)
 op("/users/{id}/merge", "post", "Users", "Merge an imported placeholder user into an existing account: authorship, permissions, likes, watches and mentions move to it (admins)", req=body(obj({"intoUserId": uuid}, ["intoUserId"])), res=resp(obj({"mergedInto": uuid, "moved": anyobj})))
 op("/users/{id}/reset-mfa", "post", "Users", "Reset a user's two-factor authentication (admins)", res=NO)

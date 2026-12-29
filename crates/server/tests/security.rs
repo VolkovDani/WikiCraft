@@ -217,3 +217,100 @@ async fn addresses_and_link_reports_reveal_no_restricted_pages() {
 async fn owner_no_redirects(app: &common::TestApp) -> reqwest::Client {
     app.no_redirects(Some(("owner@acme.test", "correct horse"))).await
 }
+
+/// An invitation can be taken back: the link stops working and the address is free again. People
+/// the wiki already names stay as a name, without an account or any access.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_invitations() {
+    let app = common::spawn().await;
+    let owner = app.setup().await;
+    let (member, member_id) = app.user(&owner, "mia@acme.test", "member").await;
+    let invite = |email: &'static str| {
+        let (app, owner) = (&app, owner.clone());
+        async move {
+            let (st, r) = app.post(&owner, "/users/invite", json!({"email": email})).await;
+            assert_eq!(st, 201, "{r}");
+            let token = r["inviteUrl"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+            (r["id"].as_str().unwrap().to_string(), token)
+        }
+    };
+    let status = |id: String| {
+        let (app, owner) = (&app, owner.clone());
+        async move {
+            let (_, r) = app.get(&owner, "/users?include_placeholders=true").await;
+            r.as_array().unwrap().iter().find(|u| u["id"] == id.as_str()).map(|u| u["status"].as_str().unwrap().to_string())
+        }
+    };
+
+    let (id, token) = invite("typo@acme.test").await;
+    app.post(&owner, "/spaces", json!({"key": "INV", "name": "Inv"})).await;
+    let grants = json!({"grants": [{"subjectType": "user", "subjectId": id, "role": "editor"}]});
+    let (st, r) = app.put(&owner, "/spaces/INV/permissions", grants).await;
+    assert!(st < 300, "{st} {r}");
+    assert_eq!(app.delete(&member, &format!("/users/{id}/invite")).await, 403, "admins only");
+    assert_eq!(app.delete(&owner, &format!("/users/{id}/invite")).await, 204);
+    assert_eq!(status(id.clone()).await, None);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM space_permissions WHERE subject_id = $1::uuid").bind(&id).fetch_one(&app.state.db).await.unwrap();
+    assert_eq!(left, 0);
+    let (st, _) = app.post(&common::client(), "/auth/accept-invite", json!({"token": token, "name": "T", "password": "password-123"})).await;
+    assert_eq!(st, 400, "the link stopped working");
+    assert_eq!(app.delete(&owner, &format!("/users/{id}/invite")).await, 404);
+    // the address is free: also for an account with a password
+    app.user(&owner, "typo@acme.test", "member").await;
+
+    // accounts in use can't be removed this way
+    assert_eq!(app.delete(&owner, &format!("/users/{member_id}/invite")).await, 400);
+    assert_eq!(status(member_id).await.as_deref(), Some("active"));
+
+    // named in a page restriction: the name stays, everything that would let them in goes
+    let (id, token) = invite("rita@acme.test").await;
+    let (_, p) = app.post(&owner, "/pages", json!({"spaceKey": "INV", "title": "For Rita", "markdown": "secret"})).await;
+    let page = p["id"].as_str().unwrap().to_string();
+    let only_rita = json!({"restrictions": [{"kind": "view", "subjectType": "user", "subjectId": id}]});
+    let (st, r) = app.put(&owner, &format!("/pages/{page}/restrictions"), only_rita).await;
+    assert!(st < 300, "{st} {r}");
+    let (_, g) = app.post(&owner, "/groups", json!({"name": "Readers"})).await;
+    let (st, r) = app.post(&owner, &format!("/groups/{}/members", g["id"].as_str().unwrap()), json!({"userId": id})).await;
+    assert!(st < 300, "{st} {r}");
+    let grants = json!({"grants": [{"subjectType": "user", "subjectId": id, "role": "editor"}]});
+    assert!(app.put(&owner, "/spaces/INV/permissions", grants).await.0 < 300);
+    let before = app.get(&member, &format!("/pages/{page}")).await.0;
+    assert!(before >= 400);
+    assert_eq!(app.delete(&owner, &format!("/users/{id}/invite")).await, 204);
+    assert_eq!(status(id.clone()).await.as_deref(), Some("placeholder"));
+    assert_eq!(app.get(&member, &format!("/pages/{page}")).await.0, before);
+    let (st, _) = app.post(&common::client(), "/auth/accept-invite", json!({"token": token, "name": "R", "password": "password-123"})).await;
+    assert_eq!(st, 400);
+    let left: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM space_permissions WHERE subject_id = $1::uuid) + (SELECT count(*) FROM group_members WHERE user_id = $1::uuid)
+              + (SELECT count(*) FROM users WHERE id = $1::uuid AND email IS NOT NULL)",
+    )
+    .bind(&id)
+    .fetch_one(&app.state.db)
+    .await
+    .unwrap();
+    assert_eq!(left, 0);
+    let (_, r) = app.get(&owner, &format!("/pages/{page}/restrictions")).await;
+    assert!(r.to_string().contains("rita"), "the restriction still says who is meant: {r}");
+    // the address starts afresh, without the access of before
+    let (_, rita) = app.user(&owner, "rita@acme.test", "member").await;
+    assert_ne!(rita, id);
+
+    // an import after the invitation can make them the author of pages: that stays
+    let (id, _) = invite("alma@acme.test").await;
+    sqlx::query("UPDATE page_versions SET created_by = $1::uuid WHERE page_id = $2::uuid").bind(&id).bind(&page).execute(&app.state.db).await.unwrap();
+    let written = "SELECT count(*) FROM page_versions WHERE created_by = $1::uuid";
+    let before: i64 = sqlx::query_scalar(written).bind(&id).fetch_one(&app.state.db).await.unwrap();
+    assert!(before > 0);
+    assert_eq!(app.delete(&owner, &format!("/users/{id}/invite")).await, 204);
+    assert_eq!(status(id.clone()).await.as_deref(), Some("placeholder"));
+    let after: i64 = sqlx::query_scalar(written).bind(&id).fetch_one(&app.state.db).await.unwrap();
+    assert_eq!(after, before);
+
+    // an imported author who was invited goes back to being one
+    let (id, _) = invite("ian@acme.test").await;
+    sqlx::query("UPDATE users SET external_ref = 'conf:ian' WHERE id = $1::uuid").bind(&id).execute(&app.state.db).await.unwrap();
+    assert_eq!(app.delete(&owner, &format!("/users/{id}/invite")).await, 204);
+    assert_eq!(status(id.clone()).await.as_deref(), Some("placeholder"));
+    assert_eq!(invite("ian@acme.test").await.0, id, "still found by the address");
+}

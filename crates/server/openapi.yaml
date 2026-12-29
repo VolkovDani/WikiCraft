@@ -2108,6 +2108,26 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /users/{id}/invite:
+    delete:
+      tags:
+      - Users
+      summary: Cancel an invitation that wasn't accepted yet; someone the wiki already names stays as a name without an account
+        (admins)
+      operationId: delete_users_id_invite
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema: *id001
+      responses:
+        '204': *id008
+        4XX:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /users/{id}:
     patch:
       tags:

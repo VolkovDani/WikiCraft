@@ -147,6 +147,8 @@ grant leaves out.
 Adding people:
 
 - *Invite* sends an e-mail with a link (needs outgoing mail), or copies the link for you.
+  Until it is accepted, *Cancel invitation* in the list of users takes it back; the link stops
+  working.
 - *Add with password* creates the account directly.
 - *Open sign-up* (Administration → Users) lets anyone with an address at your domains create an
   account after confirming their e-mail.
